@@ -510,8 +510,7 @@ cargo run -p receiver -- virtual --sim-position 32.0002,45.0002,30 --depth 30
 
 **Problem:** The virtual receiver receives messages but prints `No position`.
 
-The message names the reason. The usual ones are a missing `--sim-position` (the emulator then does not
-model travel time, and the ranges are inconsistent), a `--sound-speed` that differs from the one of the
+The message names the reason. The usual ones are a `--sound-speed` that differs from the one of the
 daemon, missing `--depth` and `--sound-speed` away from the centre of the beacons (`Position too
 uncertain to report`), beacons on a line, and V2 beacons. See the
 [table of messages](../virtual-receiver-integration.md#troubleshooting).

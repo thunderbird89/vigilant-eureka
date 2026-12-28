@@ -596,7 +596,8 @@ pub enum ReceiverCommand {
         #[arg(long, default_value_t = ipc_client::DEFAULT_IPC_PORT)]
         port: u16,
         
-        /// True position of the simulated receiver, from which the emulator derives the travel times
+        /// True position of the simulated receiver, from which the emulator derives the travel
+        /// times. Without it there is no position
         #[arg(long, value_name = "LAT,LON,DEPTH", value_parser = parse_position, allow_hyphen_values = true)]
         sim_position: Option<GeodeticPosition>,
         

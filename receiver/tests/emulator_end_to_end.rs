@@ -124,11 +124,14 @@ async fn v2_beacons_are_refused() {
     assert!(stderr.contains("use V4"), "{stderr}");
 }
 
+/// Regression: the time of reading from the TCP connection counted as the arrival of
+/// the sound. Beacons 5 m apart then gave a position with a stated accuracy of 2.5 m.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_position_without_modelled_travel_times() {
-    let output = receive(&SURFACE, BeaconMessageVersion::V4, &["--depth", "60"]).await;
-    let stderr = assert_gives_no_position(&output);
-    assert!(stderr.contains("without --sim-position"), "{stderr}");
-    // The beacons were heard: their ranges are what is wrong
-    assert!(stderr.contains("Error: Anchor ranges are inconsistent"), "{stderr}");
+    let close = [(32.0, 45.0, 0.0), (32.000045, 45.0, 0.0), (32.000045, 45.000053, 0.0), (32.0, 45.000053, 0.0)];
+    for beacons in [SURFACE, close] {
+        let output = receive(&beacons, BeaconMessageVersion::V4, &["--depth", "0"]).await;
+        let stderr = assert_gives_no_position(&output);
+        assert!(stderr.contains("Error: Configuration error: sim_position"), "{stderr}");
+    }
 }

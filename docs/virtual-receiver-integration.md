@@ -44,8 +44,9 @@ The position follows from the travel time of the signals. The emulator can only 
 knows where the receiver is, which is what `--sim-position LAT,LON,DEPTH` states. The receiver uses
 the value for nothing else than this request and the `Error against --sim-position` line.
 
-Without it, messages arrive at once and all ranges are wrong. The receiver prints a warning,
-rejects the ranges as inconsistent and exits with code 1.
+Without it, the emulator sends the messages without an arrival time. The time at which they are read
+says nothing about the way of the sound, so the receiver does not start. It prints
+`Configuration error: sim_position` and exits with code 1.
 
 ## Options
 
@@ -53,7 +54,7 @@ rejects the ranges as inconsistent and exits with code 1.
 |---|---|---|
 | `--channel <NAME>` | `default` | Virtual channel, must equal the `--channel` of the emulator |
 | `--id <ID>` | 1 | Receiver ID |
-| `--sim-position <LAT,LON,DEPTH>` | none | True position of the simulated receiver |
+| `--sim-position <LAT,LON,DEPTH>` | none, required | True position of the simulated receiver |
 | `--update-interval <S>` | 1 | Seconds between position computations |
 | `--max-attempts <N>` | 100 | Number of computations, successful or not |
 | `--max-age <S>` | 7 | Ignore beacons last heard longer ago. Must exceed the transmission interval of the beacons (5 s by default in the emulator). A high value costs accuracy, see `--max-speed` |
@@ -83,7 +84,7 @@ stream position is lost, so the connection must be closed.
 | Message | Direction | Meaning |
 |---|---|---|
 | `Subscribe { channel_name, receiver_id, receiver_position }` | to the emulator | Listen to a channel. Answered with `Ack`, or with `Error` if the position is impossible |
-| `VirtualMessage` | from the emulator | Beacon message without travel time, sent if `receiver_position` is `None` |
+| `VirtualMessage` | from the emulator | Beacon message without travel time, sent if `receiver_position` is `None`. The receiver refuses to range on it and closes the connection |
 | `PropagatedMessage { message, arrival_time_us }` | from the emulator | Beacon message, sent if `receiver_position` is given |
 | `Unsubscribe`, `Heartbeat`, `ListChannels` | to the emulator | |
 | `Ack`, `Error`, `ChannelList` | from the emulator | |
@@ -115,7 +116,8 @@ Both start what they need on a free port.
 | `Connection failed` | The daemon is not running, or listens on another port |
 | `Insufficient anchors: 0 available` | Different channel names, or the daemon has no running beacons |
 | `Insufficient anchors: 2 available, 3 required` | Not enough beacons, or `--max-age` is shorter than the transmission interval |
-| `Anchor ranges are inconsistent` | No `--sim-position`, a `--sound-speed` that differs from the one of the daemon, a wrong clock, or a faulty beacon. With four or five beacons, a faulty one usually leads to no position. It is excluded only if at least five others remain |
+| `Configuration error: sim_position` | `--sim-position` is missing |
+| `Anchor ranges are inconsistent` | A `--sound-speed` that differs from the one of the daemon, a wrong clock, or a faulty beacon. With four or five beacons, a faulty one usually leads to no position. It is excluded only if at least five others remain |
 | `Position too uncertain to report` | Usually `--depth` and `--sound-speed` are missing and the receiver is not near the centre of the beacons: pass `--depth` first of all, then `--water-temp` and `--salinity`. Otherwise the signals are old (transmit more often), or the beacons do not surround the receiver |
 | `Ambiguous position` | Two separate places fit the ranges: pass `--depth` and `--sound-speed`, or add a beacon |
 | `Not cross-checked: a faulty anchor would go unnoticed` | Without one of the beacons the others give no position, as always with three: add a beacon |

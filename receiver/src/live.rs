@@ -30,8 +30,24 @@ struct Heard {
     /// Transmission time as stated in the message
     transmitted_us: u64,
     received_us: u64,
+    /// When the message was taken in, by a clock that cannot be set
+    heard_at: Instant,
     travel_time_s: f64,
     timing_sigma_s: f64,
+}
+
+impl Heard {
+    /// Age of the signal. The wall clock includes the time that the message waited
+    /// before it was taken in, but it can be set back. The other one cannot, so the
+    /// longer time is the safe one.
+    fn age(&self, now_us: u64) -> Duration {
+        longer_of(now_us.saturating_sub(self.received_us), self.heard_at)
+    }
+}
+
+/// The time since `since`, or `wall_clock_us` if that is longer.
+fn longer_of(wall_clock_us: u64, since: Instant) -> Duration {
+    Duration::from_micros(wall_clock_us).max(since.elapsed())
 }
 
 /// Collects beacon messages and computes positions from the latest of each beacon.
@@ -41,13 +57,13 @@ struct Heard {
 #[derive(Debug)]
 pub struct LiveReceiver {
     config: SolverConfig,
-    max_age_us: u64,
+    max_age: Duration,
     heard: BTreeMap<String, Heard>,
 }
 
 impl LiveReceiver {
     pub fn new(config: SolverConfig, max_age: Duration) -> Self {
-        Self { config, max_age_us: max_age.as_micros() as u64, heard: BTreeMap::new() }
+        Self { config, max_age, heard: BTreeMap::new() }
     }
 
     /// Take in a message that arrived at `received_at_us`. Returns whether it is
@@ -115,6 +131,7 @@ impl LiveReceiver {
                 position: message.position,
                 transmitted_us: message.timestamp_us,
                 received_us: received_at_us,
+                heard_at: Instant::now(),
                 travel_time_s,
                 timing_sigma_s,
             },
@@ -125,7 +142,7 @@ impl LiveReceiver {
     /// Whether `heard` is recent. An arrival far in the future means that the clock
     /// was set back since, which makes the age unknown.
     fn is_current(&self, heard: &Heard, now_us: u64) -> bool {
-        heard.received_us.abs_diff(now_us) <= self.max_age_us
+        Duration::from_micros(heard.received_us.saturating_sub(now_us)).max(heard.age(now_us)) <= self.max_age
     }
 
     /// Position from the beacons heard within the maximum age.
@@ -142,7 +159,7 @@ impl LiveReceiver {
                 position: h.position,
                 travel_time_s: h.travel_time_s,
                 timing_sigma_s: h.timing_sigma_s,
-                age_s: now_us.saturating_sub(h.received_us) as f64 / 1e6,
+                age_s: h.age(now_us).as_secs_f64(),
             })
             .collect();
         solve(&observations, depth, &self.config)
@@ -173,10 +190,13 @@ pub async fn run(options: LiveOptions) -> Result<PositionFix, PositioningError> 
         return Err(error);
     }
     if options.sim_position.is_none() {
-        eprintln!(
-            "Warning: without --sim-position the emulator does not model the travel time of the signals. \
-             No valid position can be expected."
-        );
+        // The emulator then sends signals without an arrival time
+        return Err(PositioningError::ConfigurationError {
+            parameter: "sim_position".to_string(),
+            current_value: "none".to_string(),
+            expected_range: "--sim-position LAT,LON,DEPTH, from which the emulator derives the travel times".to_string(),
+            impact: ConfigurationImpact::Critical,
+        });
     }
     let transceiver_error = |error| PositioningError::TransceiverError {
         transceiver_id: options.receiver_id,
@@ -236,6 +256,10 @@ struct Session {
     receiver: LiveReceiver,
     parser: MessageParser,
     tracker: Tracker,
+    /// Time of the track. Starts as Unix time, but does not follow a clock set back
+    track_time_us: u64,
+    /// When the track was last updated, by the wall clock and by one that cannot be set
+    tracked_at: Option<(u64, Instant)>,
     /// Limit of the solver, which applies to an extrapolated depth as well
     max_vertical_accuracy_m: f64,
     depth: Option<DepthReading>,
@@ -253,6 +277,8 @@ impl Session {
             receiver: LiveReceiver::new(options.config.clone(), options.max_age),
             parser: MessageParser::new(),
             tracker: Tracker::new(TrackerConfig::new(options.config.max_receiver_speed_mps)),
+            track_time_us: 0,
+            tracked_at: None,
             max_vertical_accuracy_m: options.config.max_vertical_accuracy_m,
             depth: options.depth,
             sim_position: options.sim_position,
@@ -313,8 +339,16 @@ impl Session {
         if !std::mem::take(&mut self.news) {
             return None;
         }
+        self.track_time_us = match self.tracked_at {
+            Some((then_us, then)) => {
+                let passed = longer_of(now_us.saturating_sub(then_us), then).as_micros() as u64;
+                self.track_time_us.saturating_add(passed)
+            }
+            None => now_us,
+        };
+        self.tracked_at = Some((now_us, Instant::now()));
         self.tracker
-            .update(fix, now_us)
+            .update(fix, self.track_time_us)
             .map_err(|error| eprintln!("Warning: fix does not match the track: {error}"))
             .ok()
     }
@@ -662,6 +696,52 @@ mod tests {
         }
     }
 
+    /// Regression: the age of a signal came from the wall clock alone. After a step back
+    /// of 4 s it seemed 4 s younger, and the motion since was missing in the accuracy.
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_set_back_does_not_make_signals_younger() {
+        let accuracy_after = |step_back_us: u64| async move {
+            let mut receiver = new_receiver();
+            (0..5).for_each(|i| assert_eq!(hear(&mut receiver, i, T0_US), Ok(true)));
+            tokio::time::advance(Duration::from_millis(4500)).await;
+            receiver.solve_at(T0_US + 4_500_000 - step_back_us, None).unwrap().horizontal_accuracy_m
+        };
+        let steady = accuracy_after(0).await;
+        for step_back_us in [1_000_000, 4_000_000, 4_500_000, 6_000_000] {
+            // The signals take up to 0.5 s, at 1 m/s
+            let accuracy = accuracy_after(step_back_us).await;
+            assert!(accuracy > steady - 0.01 && accuracy < steady + 0.5, "{step_back_us}: {accuracy}, {steady}");
+        }
+        
+        // Too old by the time that really passed
+        let mut receiver = new_receiver();
+        (0..5).for_each(|i| assert_eq!(hear(&mut receiver, i, T0_US), Ok(true)));
+        tokio::time::advance(Duration::from_millis(5100)).await;
+        assert!(matches!(
+            receiver.solve_at(T0_US + 1_000_000, None),
+            Err(PositioningError::InsufficientAnchors { available: 0, .. })
+        ));
+    }
+
+    /// Likewise for the track: the time between two fixes is the time that passed.
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_set_back_does_not_disturb_the_track() {
+        let mut session = Session::new(&options(IpcServer { host: String::new(), port: 0 }));
+        (0..5).for_each(|i| assert_eq!(hear(&mut session.receiver, i, T0_US), Ok(true)));
+        let fix = session.receiver.solve_at(T0_US + 500_000, None).unwrap();
+        session.news = true;
+        assert!(session.follow(&fix, T0_US + 500_000).unwrap().restarted);
+        for (passed_s, now_us) in [(2, T0_US - 1_000_000), (2, T0_US + 1_000_000), (1, T0_US + 5_000_000)] {
+            tokio::time::advance(Duration::from_secs(passed_s)).await;
+            session.news = true;
+            let before = session.track_time_us;
+            assert!(!session.follow(&fix, now_us).expect("the track goes on").restarted);
+            // A step forward counts in full, because the time may really have passed
+            let expected = if passed_s == 1 { 4_000_000 } else { 2_000_000 };
+            assert_eq!(session.track_time_us - before, expected);
+        }
+    }
+
     #[test]
     fn refused_beacon_is_reported_once() {
         let mut session = Session::new(&options(IpcServer { host: String::new(), port: 0 }));
@@ -854,8 +934,11 @@ mod tests {
     #[tokio::test]
     async fn run_ends_without_any_signal() {
         let (_listener, server) = listen().await;
-        let error = run(LiveOptions { sim_position: None, ..options(server) }).await.unwrap_err();
+        let error = run(options(server.clone())).await.unwrap_err();
         assert!(matches!(error, PositioningError::InsufficientAnchors { available: 0, .. }), "{error}");
+        
+        let error = run(LiveOptions { sim_position: None, ..options(server) }).await.unwrap_err();
+        assert!(matches!(&error, PositioningError::ConfigurationError { parameter, .. } if parameter == "sim_position"));
     }
 
     #[tokio::test]

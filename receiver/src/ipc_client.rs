@@ -5,7 +5,7 @@ use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shared_positioning::{encode_frame, unix_time_us, CommError, FrameDecoder, IpcMessage, VirtualMessage};
+use shared_positioning::{encode_frame, CommError, FrameDecoder, IpcMessage, VirtualMessage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -29,7 +29,7 @@ pub struct IpcServer {
 #[derive(Debug, Clone)]
 pub struct ReceivedSignal {
     pub message: VirtualMessage,
-    /// Arrival time, Unix microseconds
+    /// Arrival time as modelled by the emulator, Unix microseconds
     pub received_at_us: u64,
 }
 
@@ -144,14 +144,16 @@ async fn read_signals(
             Ok(count) => decoder.push(&buffer[..count]),
             Err(e) => break connection_error(e),
         }
-        let now_us = unix_time_us();
         loop {
             let signal = match decoder.next_message() {
                 Ok(Some(IpcMessage::PropagatedMessage { message, arrival_time_us })) => {
                     ReceivedSignal { message, received_at_us: arrival_time_us }
                 }
-                Ok(Some(IpcMessage::VirtualMessage(message))) => {
-                    ReceivedSignal { message, received_at_us: now_us }
+                // The time of reading it says nothing about the travel time of the sound
+                Ok(Some(IpcMessage::VirtualMessage(_))) => {
+                    break 'connection CommError::UnsupportedOperation {
+                        operation: "ranging on a signal without a modelled arrival time".to_string(),
+                    };
                 }
                 Ok(Some(IpcMessage::Error { message })) => {
                     eprintln!("IPC server reports an error: {message}");
@@ -250,15 +252,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_message_gets_the_local_arrival_time() {
+    async fn signal_without_arrival_time_is_refused() {
         let (mut client, mut peer) = connected().await;
-        let before = unix_time_us();
         for message in [IpcMessage::Ack, IpcMessage::Error { message: "x".into() }, IpcMessage::VirtualMessage(signal(9))] {
             peer.write_all(&encode_frame(&message).unwrap()).await.unwrap();
         }
-        let received = client.recv().await.unwrap();
-        assert_eq!(received.message.message_data, [9]);
-        assert!((before..=unix_time_us()).contains(&received.received_at_us));
+        assert!(matches!(client.recv().await, Err(CommError::UnsupportedOperation { .. })));
     }
 
     /// Regression: the client used to claim to be connected for ever.
@@ -266,7 +265,8 @@ mod tests {
     async fn server_closing_the_connection_is_reported() {
         let (mut client, mut peer) = connected().await;
         assert!(client.is_connected());
-        peer.write_all(&encode_frame(&IpcMessage::VirtualMessage(signal(1))).unwrap()).await.unwrap();
+        let last = IpcMessage::PropagatedMessage { message: signal(1), arrival_time_us: 111 };
+        peer.write_all(&encode_frame(&last).unwrap()).await.unwrap();
         drop(peer);
         // What was received before is still delivered
         assert_eq!(client.recv().await.unwrap().message.message_data, [1]);

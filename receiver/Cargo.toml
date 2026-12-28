@@ -13,6 +13,7 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 clap = { version = "4.0", features = ["derive"] }
 
 [dev-dependencies]
+tokio = { version = "1.0", features = ["test-util"] }
 beacon-emulator = { path = "../beacon-emulator" }
 proptest = "1.0"
 rand = "0.8"

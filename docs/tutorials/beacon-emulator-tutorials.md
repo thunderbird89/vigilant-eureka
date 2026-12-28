@@ -203,7 +203,7 @@ We'll create a square formation with known positions to test positioning accurac
    ```
    
    `--sim-position` is the true position of the simulated receiver. The emulator needs it to model the
-   travel time of the signals; without it no position can be computed. `--depth` is the reading of the
+   travel time of the signals; without it the receiver does not start. `--depth` is the reading of the
    pressure sensor. The beacons are all at the same depth, so without it the receiver reports
    `Depth: not determined` or, away from the centre of the beacons and without `--sound-speed`, no
    position at all.

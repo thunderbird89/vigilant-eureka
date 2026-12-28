@@ -177,7 +177,12 @@ impl MovementCoordinateTransformer {
     fn position_to_geodetic(position: Position) -> GeodeticPosition {
         GeodeticPosition {
             latitude: position.lat,
-            longitude: position.lon,
+            // Crossing the antimeridian leaves the range -180 to 180
+            longitude: if position.lon.abs() > 180.0 {
+                (position.lon + 180.0).rem_euclid(360.0) - 180.0
+            } else {
+                position.lon
+            },
             depth: position.depth,
         }
     }
@@ -251,7 +256,8 @@ impl MovementCoordinateTransformer {
         // Calculate offset from center in local coordinates
         let east_offset = radius_m * angle.sin();
         let north_offset = radius_m * angle.cos();
-        let offset_vector = Vector3::new(east_offset, north_offset, 0.0);
+        // The third local coordinate is the absolute depth, not an offset
+        let offset_vector = Vector3::new(east_offset, north_offset, initial_position.depth);
         
         // Convert initial position to reference
         let initial_pos = Self::geodetic_to_position(initial_position);
@@ -552,7 +558,8 @@ mod tests {
         // Positions should be different
         assert_ne!(pos1.latitude, pos2.latitude);
         assert_ne!(pos1.longitude, pos2.longitude);
-        assert_eq!(pos1.depth, pos2.depth); // Depth should remain the same
+        assert_eq!(pos1.depth, center_pos.depth); // Depth should remain the same
+        assert_eq!(pos2.depth, center_pos.depth);
     }
     
     #[test]
@@ -571,6 +578,39 @@ mod tests {
         // Random movement should produce a valid position
         let new_pos = result.unwrap();
         assert!(MovementPatternValidator::validate_position(new_pos).is_ok());
+    }
+    
+    #[test]
+    fn movement_covers_the_true_distance() {
+        use shared_positioning::geodesy::slant_range_m;
+        let mut transformer = MovementCoordinateTransformer::new();
+        for latitude in [-60.0, 0.0, 32.123, 70.0] {
+            let start = GeodeticPosition { latitude, longitude: 45.476, depth: 25.0 };
+            for bearing in [0.0, 45.0, 90.0, 200.0] {
+                let moved = transformer.apply_linear_movement(start, 2.0, bearing, 500.0).unwrap();
+                // 0.1 % of 1000 m: the scale of a degree changes slightly along the way
+                assert!((slant_range_m(&start, &moved) - 1000.0).abs() < 1.0);
+                assert_eq!(moved.depth, 25.0);
+            }
+            let on_circle = transformer.apply_circular_movement(start, 1000.0, 60.0, 7.0).unwrap();
+            assert!((slant_range_m(&start, &on_circle) - 1000.0).abs() < 1.0);
+            // Regression: circling beacons were moved to the surface
+            assert_eq!(on_circle.depth, 25.0);
+        }
+    }
+    
+    // Regression: the longitude left its range, and no further message could be built.
+    #[test]
+    fn movement_crosses_the_antimeridian() {
+        use shared_positioning::geodesy::slant_range_m;
+        let mut transformer = MovementCoordinateTransformer::new();
+        for (longitude, bearing) in [(179.9999, 90.0), (-179.9999, 270.0)] {
+            let start = GeodeticPosition { latitude: 10.0, longitude, depth: 5.0 };
+            let moved = transformer.apply_linear_movement(start, 10.0, bearing, 10.0).unwrap();
+            MovementPatternValidator::validate_position(moved).unwrap();
+            assert!(moved.longitude * longitude < 0.0);
+            assert!((slant_range_m(&start, &moved) - 100.0).abs() < 0.1);
+        }
     }
     
     #[test]

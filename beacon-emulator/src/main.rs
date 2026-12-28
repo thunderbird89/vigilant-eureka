@@ -8,7 +8,7 @@ use beacon_emulator::{
     scenario_templates::{generate_scenario_config, generate_all_scenarios},
 };
 use clap::Parser;
-use shared_positioning::{GeodeticPosition, BeaconConfig};
+use shared_positioning::{BeaconMessageVersion, GeodeticPosition};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -61,30 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
             
-            // Create emulator manager for daemon mode
-            let mut emulator = match EmulatorManager::new_with_persistence(&cli.channel).await {
-                Ok(mut manager) => {
-                    // Set custom state file path if provided
-                    if let Some(ref state_file_path) = cli.state_file {
-                        manager.set_state_file_path(state_file_path.clone());
-                        // Reload state from the new path
-                        if let Err(e) = manager.load_state().await {
-                            warn!("Failed to load state from custom path: {}", e);
-                        }
-                    }
-                    debug!("Loaded existing emulator state");
-                    manager
-                }
-                Err(e) => {
-                    warn!("Failed to load existing state, starting fresh: {}", e);
-                    let mut manager = EmulatorManager::new(&cli.channel);
-                    // Set custom state file path if provided
-                    if let Some(ref state_file_path) = cli.state_file {
-                        manager.set_state_file_path(state_file_path.clone());
-                    }
-                    manager
-                }
-            };
+            let mut emulator = load_emulator(&cli).await;
             
             // Execute daemon command directly
             let command = cli.command.clone();
@@ -125,25 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 warn!("No daemon running. Commands will execute in legacy mode.");
                 warn!("For better experience, start daemon with: beacon-emulator daemon");
                 
-                let mut emulator = match EmulatorManager::new_with_persistence(&cli.channel).await {
-                    Ok(mut manager) => {
-                        if let Some(ref state_file_path) = cli.state_file {
-                            manager.set_state_file_path(state_file_path.clone());
-                            if let Err(e) = manager.load_state().await {
-                                warn!("Failed to load state from custom path: {}", e);
-                            }
-                        }
-                        manager
-                    }
-                    Err(e) => {
-                        warn!("Failed to load existing state, starting fresh: {}", e);
-                        let mut manager = EmulatorManager::new(&cli.channel);
-                        if let Some(ref state_file_path) = cli.state_file {
-                            manager.set_state_file_path(state_file_path.clone());
-                        }
-                        manager
-                    }
-                };
+                let mut emulator = load_emulator(&cli).await;
                 
                 let command = cli.command.clone();
                 match execute_command(&mut emulator, command, &cli).await {
@@ -173,6 +132,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Emulator with the state from the selected state file, or empty if that cannot be read
+async fn load_emulator(cli: &Cli) -> EmulatorManager {
+    let new_emulator = || {
+        let mut manager = EmulatorManager::new(&cli.channel);
+        if let Some(path) = &cli.state_file {
+            manager.set_state_file_path(path.clone());
+        }
+        manager
+    };
+    
+    let mut manager = new_emulator();
+    if let Err(e) = manager.load_state().await {
+        warn!("Failed to load existing state, starting fresh: {}", e);
+        return new_emulator();
+    }
+    manager
+}
+
 async fn execute_command(
     emulator: &mut EmulatorManager,
     command: EmulatorCommand,
@@ -186,11 +163,11 @@ async fn execute_command(
             depth,
             config,
             interval,
-            version: _version, // TODO: Use version when implementing message building
+            version,
             movement,
             start,
         } => {
-            execute_create_command(emulator, id, lat, lon, depth, config, interval, movement, start).await
+            execute_create_command(emulator, id, lat, lon, depth, config, interval, version.map(Into::into), movement, start).await
         }
         
         EmulatorCommand::List { detailed, running_only, format } => {
@@ -237,8 +214,9 @@ async fn execute_command(
             execute_clear_command(emulator, confirm, cli_flags.non_interactive).await
         }
         
-        EmulatorCommand::Daemon { status_interval, auto_start, background } => {
-            execute_daemon_command(emulator, status_interval, auto_start, background).await
+        EmulatorCommand::Daemon { status_interval, auto_start, background, sound_speed } => {
+            emulator.set_sound_speed(sound_speed)?;
+            execute_daemon_command(emulator, status_interval, auto_start, background, cli_flags.ipc_port).await
         }
         
         EmulatorCommand::GenerateTemplate { output, format, emulator: is_emulator, lat, lon, depth } => {
@@ -303,7 +281,8 @@ async fn execute_create_command(
     lon: f64,
     depth: f64,
     config_path: Option<std::path::PathBuf>,
-    interval: u32,
+    interval: Option<u32>,
+    version: Option<BeaconMessageVersion>,
     movement: MovementPattern,
     start: bool,
 ) -> Result<(), EmulatorError> {
@@ -320,24 +299,10 @@ async fn execute_create_command(
     // Validate position
     MovementPatternValidator::validate_position(position)?;
     
-    // Load configuration if provided
-    let config = if let Some(config_path) = config_path {
-        if !config_path.exists() {
-            return Err(EmulatorError::IoError(
-                std::io::Error::new(std::io::ErrorKind::NotFound, "Configuration file not found")
-            ));
-        }
-        Some(emulator.load_beacon_config(&config_path).await?)
-    } else {
-        // Create default config with custom interval
-        let beacon_id = id.unwrap_or_else(Uuid::new_v4);
-        let mut config = BeaconConfig::new(beacon_id);
-        config.transmission.interval_ms = interval;
-        Some(config)
-    };
+    let config = emulator.build_beacon_config(id, config_path.as_deref(), interval, version).await?;
     
     // Create beacon
-    let beacon_id = emulator.create_beacon(id, position, config).await?;
+    let beacon_id = emulator.create_beacon(id, position, Some(config)).await?;
     
     // Set movement pattern
     emulator.update_beacon_movement_pattern(beacon_id, movement.clone()).await?;
@@ -378,16 +343,24 @@ async fn execute_list_command(
         return Ok(());
     }
     
+    print_beacons(&beacons, detailed, format)
+}
+
+fn print_beacons(
+    beacons: &[beacon_emulator::VirtualBeaconStatus],
+    detailed: bool,
+    format: ListFormat,
+) -> Result<(), EmulatorError> {
     match format {
         ListFormat::Table => {
-            print_beacons_table(&beacons, detailed);
+            print_beacons_table(beacons, detailed);
         }
         ListFormat::Json => {
-            let json = serde_json::to_string_pretty(&beacons)?;
+            let json = serde_json::to_string_pretty(beacons)?;
             println!("{}", json);
         }
         ListFormat::Csv => {
-            print_beacons_csv(&beacons, detailed)?;
+            print_beacons_csv(beacons, detailed)?;
         }
     }
     
@@ -629,7 +602,7 @@ async fn execute_scenario_command(
     spacing: f64,
     center: GeodeticPosition,
     start_all: bool,
-    _interval: u32,
+    interval: u32,
 ) -> Result<(), EmulatorError> {
     // Validate parameters
     MovementPatternValidator::validate_position(center)?;
@@ -641,7 +614,9 @@ async fn execute_scenario_command(
     }
     
     // Create scenario
-    let beacon_ids = emulator.create_scenario(scenario_type.clone(), count, spacing, center).await?;
+    let beacon_ids = emulator.create_scenario_with_interval(
+        scenario_type.clone(), count, spacing, center, interval,
+    ).await?;
     
     println!("Created {} scenario with {} beacons:", scenario_type, beacon_ids.len());
     for (i, beacon_id) in beacon_ids.iter().enumerate() {
@@ -841,12 +816,14 @@ async fn execute_batch_command(
     emulator: &mut EmulatorManager,
     file: PathBuf,
     dry_run: bool,
-    _timeout: u64,
-    _continue_on_error: bool,
+    timeout: Option<u64>,
+    continue_on_error: bool,
     verbose: bool,
 ) -> Result<(), EmulatorError> {
     // Load batch configuration
-    let config = load_batch_config(&file).await?;
+    let mut config = load_batch_config(&file).await?;
+    config.settings.continue_on_error |= continue_on_error;
+    let timeout_s = timeout.unwrap_or(config.settings.timeout_seconds);
     
     // Create batch executor
     let mut executor = BatchExecutor::new(emulator).with_verbose(verbose);
@@ -874,7 +851,8 @@ async fn execute_batch_command(
     }
     
     // Execute batch operations
-    let result = executor.execute_batch(config).await?;
+    let result = tokio::time::timeout(Duration::from_secs(timeout_s), executor.execute_batch(config)).await
+        .map_err(|_| EmulatorError::ConfigError(format!("Batch execution exceeded {} s", timeout_s)))??;
     
     // Print results
     println!("Batch execution completed:");
@@ -1071,10 +1049,14 @@ async fn execute_generate_scenario_command(
 }
 
 async fn execute_daemon_client_command(command: EmulatorCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let (list_detailed, list_format) = match &command {
+        EmulatorCommand::List { detailed, format, .. } => (*detailed, format.clone()),
+        _ => (false, ListFormat::Table),
+    };
     let daemon_command = match command {
-        EmulatorCommand::Create { id, lat, lon, depth, config, interval, version: _, movement, start } => {
+        EmulatorCommand::Create { id, lat, lon, depth, config, interval, version, movement, start } => {
             let position = GeodeticPosition { latitude: lat, longitude: lon, depth };
-            DaemonCommand::CreateBeacon { id, position, config_path: config, interval, movement, start }
+            DaemonCommand::CreateBeacon { id, position, config_path: config, interval, version: version.map(Into::into), movement, start }
         }
         
         EmulatorCommand::Start { id, all } => {
@@ -1177,7 +1159,7 @@ async fn execute_daemon_client_command(command: EmulatorCommand) -> Result<(), B
             if beacons.is_empty() {
                 println!("No beacons found.");
             } else {
-                print_beacons_table(&beacons, false); // Always use table format for daemon responses
+                print_beacons(&beacons, list_detailed, list_format)?;
             }
         }
         
@@ -1209,6 +1191,7 @@ async fn execute_daemon_command(
     status_interval: u64,
     auto_start: bool,
     background: bool,
+    ipc_port: u16,
 ) -> Result<(), EmulatorError> {
     if !background {
         println!("Starting beacon emulator daemon...");
@@ -1218,10 +1201,10 @@ async fn execute_daemon_command(
     }
     
     // Start IPC server for virtual receiver connections
-    if let Err(e) = emulator.start_ipc_server(None).await {
+    if let Err(e) = emulator.start_ipc_server(Some(ipc_port)).await {
         warn!("Failed to start IPC server: {}", e);
     } else if !background {
-        println!("IPC server started on port {}", emulator.get_ipc_server_port().unwrap_or(8765));
+        println!("IPC server started on port {}", emulator.get_ipc_server_port().unwrap_or(ipc_port));
     }
     
     // Auto-start beacons if requested
@@ -1381,11 +1364,11 @@ async fn execute_generate_template_command(
         let lon = lon.ok_or_else(|| EmulatorError::ConfigError("Longitude required for emulator template".to_string()))?;
         let position = GeodeticPosition { latitude: lat, longitude: lon, depth };
         
-        emulator.generate_emulator_config_template(&output, position, format.into()).await?;
-        println!("✅ Generated emulator configuration template: {}", output.display());
+        let written = emulator.generate_emulator_config_template(&output, position, format.into()).await?;
+        println!("✅ Generated emulator configuration template: {}", written.display());
     } else {
-        emulator.generate_config_template(&output, format.into()).await?;
-        println!("✅ Generated beacon configuration template: {}", output.display());
+        let written = emulator.generate_config_template(&output, format.into()).await?;
+        println!("✅ Generated beacon configuration template: {}", written.display());
     }
     
     Ok(())

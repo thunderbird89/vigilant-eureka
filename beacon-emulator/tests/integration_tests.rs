@@ -492,10 +492,12 @@ mod scenario_integration_tests {
             assert_eq!(pos.depth, center.depth);
         }
         
-        // Positions should be different
-        assert_ne!(positions[0].latitude, positions[1].latitude);
-        assert_ne!(positions[1].latitude, positions[2].latitude);
-        assert_ne!(positions[0].latitude, positions[2].latitude);
+        // Equilateral: two corners share a latitude, and every side is the requested
+        // spacing. The scenario uses approximate meters per degree, hence 0.5 m.
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            let side = shared_positioning::geodesy::slant_range_m(&positions[a], &positions[b]);
+            assert!((side - 100.0).abs() < 0.5, "side of {side} m");
+        }
     }
     
     #[tokio::test]
@@ -649,22 +651,22 @@ mod scenario_integration_tests {
 mod configuration_integration_tests {
     use super::*;
     use integration_test_utils::*;
-    use tempfile::NamedTempFile;
     
     #[tokio::test]
     async fn test_beacon_config_file_integration() {
         let mut manager = create_test_manager().await;
         let position = create_test_position();
         
-        // Create a temporary config file
-        let temp_file = NamedTempFile::new().unwrap();
-        let config_path = temp_file.path();
-        
-        // Generate a config template
-        manager.generate_config_template(config_path, crate::config::ConfigFormat::Toml).await.unwrap();
+        // Generate a config template. Its extension follows the format.
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = manager.generate_config_template(
+            &temp_dir.path().join("beacon"),
+            crate::config::ConfigFormat::Toml,
+        ).await.unwrap();
+        assert_eq!(config_path, temp_dir.path().join("beacon.toml"));
         
         // Load config and create beacon
-        let beacon_id = manager.create_beacon_from_config(None, position, config_path).await.unwrap();
+        let beacon_id = manager.create_beacon_from_config(None, position, &config_path).await.unwrap();
         
         assert!(manager.beacon_exists(beacon_id));
         
@@ -677,19 +679,17 @@ mod configuration_integration_tests {
         let mut manager = create_test_manager().await;
         let position = create_test_position();
         
-        // Create a temporary emulator config file
-        let temp_file = NamedTempFile::new().unwrap();
-        let config_path = temp_file.path();
-        
-        // Generate an emulator config template
-        manager.generate_emulator_config_template(
-            config_path, 
+        // Generate an emulator config template. Its extension follows the format.
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = manager.generate_emulator_config_template(
+            &temp_dir.path().join("emulator"),
             position, 
             crate::config::ConfigFormat::Json
         ).await.unwrap();
+        assert_eq!(config_path, temp_dir.path().join("emulator.json"));
         
         // Load emulator config and create beacon
-        let beacon_id = manager.create_beacon_from_emulator_config(config_path).await.unwrap();
+        let beacon_id = manager.create_beacon_from_emulator_config(&config_path).await.unwrap();
         
         assert!(manager.beacon_exists(beacon_id));
         

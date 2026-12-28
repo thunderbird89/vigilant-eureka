@@ -45,9 +45,6 @@ shared-positioning = { path = "../shared-positioning" }
 # Linear algebra for coordinate transformations
 nalgebra = "0.33"
 
-# Binary serialization for IPC
-bincode = "1.3"
-
 # Futures utilities
 futures = "0.3"
 

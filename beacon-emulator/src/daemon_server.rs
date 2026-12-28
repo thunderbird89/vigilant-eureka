@@ -6,7 +6,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{info, error, debug, warn};
+use tracing::{info, error, debug};
 
 pub struct DaemonServer {
     emulator: Arc<Mutex<EmulatorManager>>,
@@ -110,8 +110,8 @@ impl DaemonServer {
         let mut emulator = emulator.lock().await;
         
         match command {
-            DaemonCommand::CreateBeacon { id, position, config_path, interval, movement, start } => {
-                match Self::handle_create_beacon(&mut emulator, id, position, config_path, interval, movement, start).await {
+            DaemonCommand::CreateBeacon { id, position, config_path, interval, version, movement, start } => {
+                match Self::handle_create_beacon(&mut emulator, id, position, config_path, interval, version, movement, start).await {
                     Ok(beacon_id) => DaemonResponse::BeaconCreated { id: beacon_id },
                     Err(e) => DaemonResponse::Error { message: e.to_string() },
                 }
@@ -214,8 +214,8 @@ impl DaemonServer {
                 DaemonResponse::Status { stats }
             }
             
-            DaemonCommand::CreateScenario { scenario_type, count, spacing, center, start_all, interval: _ } => {
-                match emulator.create_scenario(scenario_type.clone(), count, spacing, center).await {
+            DaemonCommand::CreateScenario { scenario_type, count, spacing, center, start_all, interval } => {
+                match emulator.create_scenario_with_interval(scenario_type.clone(), count, spacing, center, interval).await {
                     Ok(beacon_ids) => {
                         if start_all {
                             let mut started_count = 0;
@@ -240,8 +240,10 @@ impl DaemonServer {
             }
             
             DaemonCommand::ExportLogs { output, format, duration, all_time, beacon, include_messages } => {
-                match Self::handle_export_logs(&emulator, output, format, duration, all_time, beacon, include_messages).await {
-                    Ok(message) => DaemonResponse::Success { message: Some(message) },
+                match emulator.export_logs(&output, format, duration, all_time, beacon, include_messages).await {
+                    Ok(count) => DaemonResponse::Success {
+                        message: Some(format!("Exported {} log entries to {}", count, output.display()))
+                    },
                     Err(e) => DaemonResponse::Error { message: e.to_string() },
                 }
             }
@@ -271,12 +273,12 @@ impl DaemonServer {
         id: Option<uuid::Uuid>,
         position: shared_positioning::GeodeticPosition,
         config_path: Option<std::path::PathBuf>,
-        interval: u32,
+        interval: Option<u32>,
+        version: Option<shared_positioning::BeaconMessageVersion>,
         movement: crate::MovementPattern,
         start: bool,
     ) -> Result<uuid::Uuid, EmulatorError> {
         use crate::movement::MovementPatternValidator;
-        use shared_positioning::BeaconConfig;
         
         // Validate movement pattern
         MovementPatternValidator::validate_pattern(&movement)?;
@@ -284,24 +286,10 @@ impl DaemonServer {
         // Validate position
         MovementPatternValidator::validate_position(position)?;
         
-        // Load configuration if provided
-        let config = if let Some(config_path) = config_path {
-            if !config_path.exists() {
-                return Err(EmulatorError::IoError(
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "Configuration file not found")
-                ));
-            }
-            Some(emulator.load_beacon_config(&config_path).await?)
-        } else {
-            // Create default config with custom interval
-            let beacon_id = id.unwrap_or_else(uuid::Uuid::new_v4);
-            let mut config = BeaconConfig::new(beacon_id);
-            config.transmission.interval_ms = interval;
-            Some(config)
-        };
+        let config = emulator.build_beacon_config(id, config_path.as_deref(), interval, version).await?;
         
         // Create beacon
-        let beacon_id = emulator.create_beacon(id, position, config).await?;
+        let beacon_id = emulator.create_beacon(id, position, Some(config)).await?;
         
         // Set movement pattern
         emulator.update_beacon_movement_pattern(beacon_id, movement).await?;
@@ -374,62 +362,6 @@ impl DaemonServer {
         }
         
         Ok(format!("Updated beacon {}: {}", id, updates.join(", ")))
-    }
-    
-    async fn handle_export_logs(
-        emulator: &EmulatorManager,
-        output: std::path::PathBuf,
-        format: crate::ExportFormat,
-        duration: u64,
-        all_time: bool,
-        beacon_id: Option<uuid::Uuid>,
-        _include_messages: bool,
-    ) -> Result<String, EmulatorError> {
-        let _actual_duration = if all_time { u64::MAX } else { duration };
-        
-        // For now, just export beacon status since log export is not yet implemented
-        let beacons = if let Some(id) = beacon_id {
-            vec![emulator.get_beacon_status(id)?]
-        } else {
-            emulator.list_beacons()
-        };
-        
-        match format {
-            crate::ExportFormat::Json => {
-                let json = serde_json::to_string_pretty(&beacons)
-                    .map_err(|e| EmulatorError::SerializationError(e))?;
-                tokio::fs::write(&output, json).await?;
-            }
-            crate::ExportFormat::Csv => {
-                let mut csv_content = String::new();
-                csv_content.push_str("id,status,latitude,longitude,depth,movement,messages_sent,interval_ms\n");
-                
-                for beacon in &beacons {
-                    csv_content.push_str(&format!(
-                        "{},{},{},{},{},{},{},{}\n",
-                        beacon.id,
-                        if beacon.is_running { "running" } else { "stopped" },
-                        beacon.position.latitude,
-                        beacon.position.longitude,
-                        beacon.position.depth,
-                        beacon.movement_pattern,
-                        beacon.stats.messages_sent,
-                        beacon.config.transmission.interval_ms
-                    ));
-                }
-                
-                tokio::fs::write(&output, csv_content).await?;
-            }
-        }
-        
-        let message = format!("Exported {} beacon(s) to {} (format: {})", 
-            beacons.len(), output.display(), format);
-        
-        if !all_time {
-            warn!("Full log export with message history not yet implemented. Currently exporting beacon status only.");
-        }
-        
-        Ok(message)
     }
 }
 

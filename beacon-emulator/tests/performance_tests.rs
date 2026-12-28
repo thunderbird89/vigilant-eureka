@@ -582,6 +582,9 @@ mod resource_usage_tests {
     #[tokio::test]
     async fn test_state_persistence_performance() {
         let mut manager = create_test_manager().await;
+        // The default state file is shared with the tests that run at the same time
+        let dir = tempfile::tempdir().unwrap();
+        manager.set_state_file_path(dir.path().join("state.json"));
         let positions = create_test_positions(50);
         
         // Create many beacons

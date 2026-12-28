@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
-use shared_positioning::GeodeticPosition;
+use shared_positioning::{BeaconMessageVersion, GeodeticPosition};
 use crate::{MovementPattern, VirtualBeaconStatus, EmulatorManagerStats, ScenarioType, ExportFormat};
 
 /// Commands that can be sent to the daemon
@@ -12,7 +12,8 @@ pub enum DaemonCommand {
         id: Option<Uuid>,
         position: GeodeticPosition,
         config_path: Option<PathBuf>,
-        interval: u32,
+        interval: Option<u32>,
+        version: Option<BeaconMessageVersion>,
         movement: MovementPattern,
         start: bool,
     },

@@ -323,7 +323,7 @@ impl EmulatorConfigManager {
         
         // Configure for emulator use with reasonable defaults
         config.transmission.interval_ms = 5000; // 5 second interval
-        config.transmission.message_version = shared_positioning::BeaconMessageVersion::V3;
+        config.transmission.message_version = shared_positioning::BeaconMessageVersion::V4;
         config.transmission.power_level = 255; // Full power for testing
         config.transmission.max_retries = 3;
         config.transmission.retry_delay_ms = 1000;
@@ -805,53 +805,43 @@ impl EmulatorConfigManager {
         self.validation_rules = rules;
     }
     
-    /// Generate configuration template files
+    /// Generate configuration template files. The extension of the path is set to match
+    /// the format; returns the path of the written file.
     pub async fn generate_config_template(
         &self,
         template_path: &Path,
         format: ConfigFormat,
-    ) -> Result<(), EmulatorError> {
-        let template_config = Self::create_default_beacon_config();
-        
-        match format {
-            ConfigFormat::Toml => {
-                self.save_beacon_config(&template_config, &template_path.with_extension("toml")).await?;
-            }
-            ConfigFormat::Json => {
-                self.save_beacon_config(&template_config, &template_path.with_extension("json")).await?;
-            }
-            ConfigFormat::Yaml => {
-                self.save_beacon_config(&template_config, &template_path.with_extension("yaml")).await?;
-            }
-        }
-        
-        Ok(())
+    ) -> Result<PathBuf, EmulatorError> {
+        let written_path = template_path.with_extension(match format {
+            ConfigFormat::Toml => "toml",
+            ConfigFormat::Json => "json",
+            ConfigFormat::Yaml => "yaml",
+        });
+        self.save_beacon_config(&Self::create_default_beacon_config(), &written_path).await?;
+        Ok(written_path)
     }
     
-    /// Generate emulator configuration template
+    /// Generate emulator configuration template. The extension of the path is set to match
+    /// the format; returns the path of the written file.
     pub async fn generate_emulator_config_template(
         &self,
         template_path: &Path,
         position: GeodeticPosition,
         format: ConfigFormat,
-    ) -> Result<(), EmulatorError> {
+    ) -> Result<PathBuf, EmulatorError> {
         let template_config = Self::create_default_emulator_config(None, position);
         
-        match format {
-            ConfigFormat::Toml => {
-                self.save_emulator_beacon_config(&template_config, &template_path.with_extension("toml")).await?;
-            }
-            ConfigFormat::Json => {
-                self.save_emulator_beacon_config(&template_config, &template_path.with_extension("json")).await?;
-            }
+        let written_path = template_path.with_extension(match format {
+            ConfigFormat::Toml => "toml",
+            ConfigFormat::Json => "json",
             ConfigFormat::Yaml => {
                 return Err(EmulatorError::ConfigError(
                     "YAML format not supported for emulator configurations".to_string()
                 ));
             }
-        }
-        
-        Ok(())
+        });
+        self.save_emulator_beacon_config(&template_config, &written_path).await?;
+        Ok(written_path)
     }
 }
 
@@ -890,6 +880,7 @@ mod tests {
         
         assert_eq!(config.transmission.interval_ms, 5000);
         assert_eq!(config.transmission.power_level, 255);
+        assert_eq!(config.transmission.message_version, shared_positioning::BeaconMessageVersion::V4);
         assert!(!config.beacon_id.is_nil());
     }
 

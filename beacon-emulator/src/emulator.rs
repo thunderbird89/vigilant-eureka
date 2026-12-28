@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use serde::{Serialize, Deserialize};
 use shared_positioning::{
     BeaconConfig,
+    BeaconMessageVersion,
     GeodeticPosition,
 };
 use crate::{
@@ -19,6 +20,7 @@ use crate::{
     ExportFormat,
     MovementPattern,
     IpcServer,
+    ipc_server::{validate_sound_speed, DEFAULT_SOUND_SPEED_M_PER_S},
     BeaconLogger,
     LogEntryType,
     LogMetadata,
@@ -58,6 +60,7 @@ pub struct EmulatorManager {
     current_channel: String,
     state_file_path: PathBuf,
     ipc_server: Option<IpcServer>,
+    sound_speed_m_per_s: f64,
     config_manager: EmulatorConfigManager,
     logger: Arc<BeaconLogger>,
     performance_monitor: Arc<PerformanceMonitor>,
@@ -81,6 +84,7 @@ impl EmulatorManager {
             current_channel,
             state_file_path,
             ipc_server: None,
+            sound_speed_m_per_s: DEFAULT_SOUND_SPEED_M_PER_S,
             config_manager,
             logger,
             performance_monitor,
@@ -170,6 +174,31 @@ impl EmulatorManager {
         }
         
         Ok(beacon_id)
+    }
+    
+    /// Configuration for a new beacon: the file if there is one, else the emulator
+    /// defaults, with the explicitly given options on top
+    pub async fn build_beacon_config(
+        &self,
+        id: Option<Uuid>,
+        config_path: Option<&Path>,
+        interval_ms: Option<u32>,
+        version: Option<BeaconMessageVersion>,
+    ) -> Result<BeaconConfig, EmulatorError> {
+        let mut config = match config_path {
+            Some(path) => self.load_beacon_config(path).await?,
+            None => self.create_default_beacon_config(),
+        };
+        if let Some(id) = id {
+            config.beacon_id = id;
+        }
+        if let Some(interval_ms) = interval_ms {
+            config.transmission.interval_ms = interval_ms;
+        }
+        if let Some(version) = version {
+            config.transmission.message_version = version;
+        }
+        Ok(config)
     }
     
     /// Create a new virtual beacon from a configuration file
@@ -479,6 +508,11 @@ impl EmulatorManager {
                 tracing::warn!("Failed to log position update: {}", e);
             }
             
+            // Save state after updating the position
+            if let Err(e) = self.save_state().await {
+                eprintln!("Warning: Failed to save state after updating the position: {}", e);
+            }
+            
             Ok(())
         } else {
             Err(EmulatorError::BeaconNotFound(id))
@@ -493,6 +527,12 @@ impl EmulatorManager {
     ) -> Result<(), EmulatorError> {
         if let Some(beacon) = self.virtual_beacons.get_mut(&id) {
             beacon.update_config(config)?;
+            
+            // Save state after updating the configuration
+            if let Err(e) = self.save_state().await {
+                eprintln!("Warning: Failed to save state after updating the configuration: {}", e);
+            }
+            
             Ok(())
         } else {
             Err(EmulatorError::BeaconNotFound(id))
@@ -528,18 +568,36 @@ impl EmulatorManager {
                 tracing::warn!("Failed to log movement pattern change: {}", e);
             }
             
+            // Save state after changing the movement pattern
+            if let Err(e) = self.save_state().await {
+                eprintln!("Warning: Failed to save state after changing the movement pattern: {}", e);
+            }
+            
             Ok(())
         } else {
             Err(EmulatorError::BeaconNotFound(id))
         }
     }
     
+    /// Create a scenario whose beacons transmit every 5 seconds
     pub async fn create_scenario(
         &mut self,
         scenario_type: ScenarioType,
         count: usize,
         spacing: f64,
         center: GeodeticPosition,
+    ) -> Result<Vec<Uuid>, EmulatorError> {
+        self.create_scenario_with_interval(scenario_type, count, spacing, center, 5000).await
+    }
+    
+    /// Create a scenario with the given transmission interval
+    pub async fn create_scenario_with_interval(
+        &mut self,
+        scenario_type: ScenarioType,
+        count: usize,
+        spacing: f64,
+        center: GeodeticPosition,
+        interval_ms: u32,
     ) -> Result<Vec<Uuid>, EmulatorError> {
         use crate::scenario::{generate_scenario_positions, validate_scenario_parameters};
         
@@ -566,8 +624,8 @@ impl EmulatorManager {
             let mut config = shared_positioning::BeaconConfig::new(beacon_id);
             
             // Configure transmission settings for scenario testing
-            config.transmission.interval_ms = 5000; // Default 5 second interval
-            config.transmission.message_version = shared_positioning::beacon_config::MessageVersion::V3;
+            config.transmission.interval_ms = interval_ms;
+            config.transmission.message_version = BeaconMessageVersion::V4;
             config.transmission.power_level = 255; // Full power for testing
             config.transmission.max_retries = 3;
             config.transmission.retry_delay_ms = 1000;
@@ -608,6 +666,11 @@ impl EmulatorManager {
             beacon_ids.len(),
             spacing
         );
+        
+        // Save state after creating the scenario
+        if let Err(e) = self.save_state().await {
+            eprintln!("Warning: Failed to save state after creating scenario: {}", e);
+        }
         
         Ok(beacon_ids)
     }
@@ -700,13 +763,13 @@ impl EmulatorManager {
         self.config_manager.validate_emulator_specific_config(config)
     }
     
-    /// Generate configuration template files
-    pub async fn generate_config_template(&self, template_path: &Path, format: crate::config::ConfigFormat) -> Result<(), EmulatorError> {
+    /// Generate configuration template files. Returns the path of the written file.
+    pub async fn generate_config_template(&self, template_path: &Path, format: crate::config::ConfigFormat) -> Result<PathBuf, EmulatorError> {
         self.config_manager.generate_config_template(template_path, format).await
     }
     
-    /// Generate emulator configuration template
-    pub async fn generate_emulator_config_template(&self, template_path: &Path, position: GeodeticPosition, format: crate::config::ConfigFormat) -> Result<(), EmulatorError> {
+    /// Generate emulator configuration template. Returns the path of the written file.
+    pub async fn generate_emulator_config_template(&self, template_path: &Path, position: GeodeticPosition, format: crate::config::ConfigFormat) -> Result<PathBuf, EmulatorError> {
         self.config_manager.generate_emulator_config_template(template_path, position, format).await
     }
     
@@ -775,6 +838,9 @@ impl EmulatorManager {
         // Set channel from saved state
         self.current_channel = state.current_channel;
         
+        // Starting a beacon saves the state, so recreate all of them first
+        let mut intended_running = Vec::new();
+        
         // Recreate beacons from saved state
         for beacon_data in state.beacons {
             let virtual_channel = {
@@ -795,11 +861,14 @@ impl EmulatorManager {
             
             self.virtual_beacons.insert(beacon_data.id, virtual_beacon);
             
-            // If beacon was intended to be running, start it
             if beacon_data.intended_running {
-                if let Err(e) = self.start_beacon(beacon_data.id).await {
-                    eprintln!("Warning: Failed to restart beacon {}: {}", beacon_data.id, e);
-                }
+                intended_running.push(beacon_data.id);
+            }
+        }
+        
+        for id in intended_running {
+            if let Err(e) = self.start_beacon(id).await {
+                eprintln!("Warning: Failed to restart beacon {}: {}", id, e);
             }
         }
         
@@ -855,7 +924,14 @@ impl EmulatorManager {
         }
     }
     
-    /// Start the IPC server for cross-platform communication
+    /// Set the sound speed used to model travel time. Call it before `start_ipc_server`.
+    pub fn set_sound_speed(&mut self, speed_m_per_s: f64) -> Result<(), EmulatorError> {
+        self.sound_speed_m_per_s = validate_sound_speed(speed_m_per_s)?;
+        Ok(())
+    }
+    
+    /// Start the IPC server for cross-platform communication. With port 0 the system
+    /// picks a free one, see `get_ipc_server_port`.
     pub async fn start_ipc_server(&mut self, port: Option<u16>) -> Result<(), EmulatorError> {
         if self.ipc_server.is_some() {
             return Err(EmulatorError::ConfigError("IPC server is already running".to_string()));
@@ -865,7 +941,7 @@ impl EmulatorManager {
         let mut ipc_server = IpcServer::new_with_shared_communication_space(
             port, 
             self.communication_space.clone()
-        );
+        ).with_sound_speed(self.sound_speed_m_per_s)?;
         
         // Start the IPC server
         ipc_server.start().await?;
@@ -909,23 +985,6 @@ impl EmulatorManager {
     pub async fn clear_logs(&self) -> Result<(), EmulatorError> {
         self.logger.clear_logs().await;
         Ok(())
-    }
-    
-    /// Synchronize communication spaces between emulator and IPC server
-    async fn sync_communication_spaces(&mut self) {
-        if let Some(ipc_server) = &self.ipc_server {
-            let server_comm_space = ipc_server.get_communication_space();
-            let mut server_space = server_comm_space.write().await;
-            
-            // Ensure all channels exist in both spaces
-            let channel_names = {
-                let comm_space = self.communication_space.read().await;
-                comm_space.list_channels()
-            };
-            for channel_name in channel_names {
-                server_space.get_or_create_channel(&channel_name);
-            }
-        }
     }
     
     /// Get performance metrics
@@ -1102,8 +1161,7 @@ pub struct EmulatorManagerStats {
 mod tests {
     use super::*;
     use shared_positioning::GeodeticPosition;
-    use tokio::time::{sleep, Duration};
-
+    use tokio::time::Duration;
 
     fn create_test_position() -> GeodeticPosition {
         GeodeticPosition {
@@ -1398,11 +1456,7 @@ mod tests {
         let mut manager = EmulatorManager::new("test_channel");
         let position = create_test_position();
         
-        // Create and start beacon
-        let beacon_id = manager.create_beacon(None, position, None).await.unwrap();
-        manager.start_beacon(beacon_id).await.unwrap();
-        
-        // Get channel to subscribe to messages after beacon is created
+        // Subscribe before the start: the first message is sent at once, the next 5 s later
         let comm_space_arc = manager.get_communication_space();
         let channel = {
             let mut comm_space = comm_space_arc.write().await;
@@ -1410,12 +1464,12 @@ mod tests {
         };
         let mut receiver = channel.subscribe();
         
-        // Wait for message transmission
-        sleep(Duration::from_millis(200)).await;
+        // Create and start beacon
+        let beacon_id = manager.create_beacon(None, position, None).await.unwrap();
+        manager.start_beacon(beacon_id).await.unwrap();
         
-        // Check if we received a message
         let received_message = tokio::time::timeout(
-            Duration::from_millis(100),
+            Duration::from_secs(10),
             receiver.recv()
         ).await;
         
@@ -1427,6 +1481,141 @@ mod tests {
         
         // Stop beacon
         manager.stop_beacon(beacon_id).await.unwrap();
+    }
+
+    fn manager_with_state(dir: &tempfile::TempDir) -> EmulatorManager {
+        let mut manager = EmulatorManager::new("test_channel");
+        manager.set_state_file_path(dir.path().join("state.json"));
+        manager
+    }
+
+    // Regression: restarting a beacon during the load overwrote the file before the
+    // beacons that follow it were read.
+    #[tokio::test]
+    async fn loading_state_keeps_every_beacon_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_state(&dir);
+        for _ in 0..4 {
+            manager.create_beacon(None, create_test_position(), None).await.unwrap();
+        }
+        manager.start_all_beacons().await.unwrap();
+        let path = manager.get_state_file_path().clone();
+        // Only the first beacon in the file is to be restarted
+        let mut state: EmulatorState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for beacon in &mut state.beacons[1..] {
+            beacon.intended_running = false;
+        }
+        std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+
+        for _ in 0..2 {
+            let mut reloaded = manager_with_state(&dir);
+            reloaded.load_state().await.unwrap();
+            assert_eq!(reloaded.get_total_beacon_count(), 4);
+            assert_eq!(reloaded.get_active_beacon_count(), 1);
+        }
+    }
+
+    // State files written before V4 have no transducer depth, and keep their version.
+    #[tokio::test]
+    async fn older_state_files_stay_loadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_state(&dir);
+        let mut config = manager.create_default_beacon_config();
+        config.transmission.message_version = BeaconMessageVersion::V3;
+        let id = manager.create_beacon(None, create_test_position(), Some(config)).await.unwrap();
+        let path = manager.get_state_file_path().clone();
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let hardware = state["beacons"][0]["config"]["hardware"].as_object_mut().unwrap();
+        assert!(hardware.remove("transducer_depth_m").is_some());
+        std::fs::write(&path, state.to_string()).unwrap();
+
+        let mut reloaded = manager_with_state(&dir);
+        reloaded.load_state().await.unwrap();
+        let status = reloaded.get_beacon_status(id).unwrap();
+        assert_eq!(status.config.transmission.message_version, BeaconMessageVersion::V3);
+        assert_eq!(status.position, create_test_position());
+    }
+
+    // Regression: updates and scenarios were lost unless a beacon was started afterwards.
+    #[tokio::test]
+    async fn updates_and_scenarios_are_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_state(&dir);
+        let ids = manager.create_scenario_with_interval(
+            ScenarioType::Triangle, 3, 100.0, create_test_position(), 700,
+        ).await.unwrap();
+
+        let mut reloaded = manager_with_state(&dir);
+        reloaded.load_state().await.unwrap();
+        let mut config = reloaded.get_beacon_status(ids[0]).unwrap().config;
+        assert_eq!(config.transmission.interval_ms, 700);
+        assert_eq!(config.transmission.message_version, BeaconMessageVersion::V4);
+        config.transmission.interval_ms = 900;
+        reloaded.update_beacon_config(ids[0], config).await.unwrap();
+        let moved = GeodeticPosition { latitude: 1.0, longitude: 2.0, depth: 3.0 };
+        reloaded.update_beacon_position(ids[1], moved).await.unwrap();
+        reloaded.update_beacon_movement_pattern(
+            ids[2], MovementPattern::Random { max_speed_m_per_s: 1.0 },
+        ).await.unwrap();
+
+        let mut last = manager_with_state(&dir);
+        last.load_state().await.unwrap();
+        assert_eq!(last.get_beacon_status(ids[0]).unwrap().config.transmission.interval_ms, 900);
+        assert_eq!(last.get_beacon_status(ids[1]).unwrap().position, moved);
+        assert!(matches!(
+            last.get_beacon_status(ids[2]).unwrap().movement_pattern,
+            MovementPattern::Random { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn explicit_options_override_the_configuration_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_with_state(&dir);
+        let mut file_config = manager.create_default_beacon_config();
+        file_config.transmission.message_version = BeaconMessageVersion::V1;
+        file_config.transmission.interval_ms = 1234;
+        let path = dir.path().join("beacon.toml");
+        manager.save_beacon_config(&file_config, &path).await.unwrap();
+
+        let defaults = manager.build_beacon_config(None, None, None, None).await.unwrap().transmission;
+        assert_eq!((defaults.message_version, defaults.interval_ms), (BeaconMessageVersion::V4, 5000));
+
+        let from_file = manager.build_beacon_config(None, Some(&path), None, None).await.unwrap().transmission;
+        assert_eq!((from_file.message_version, from_file.interval_ms), (BeaconMessageVersion::V1, 1234));
+
+        let id = Uuid::new_v4();
+        let explicit = manager
+            .build_beacon_config(Some(id), Some(&path), Some(800), Some(BeaconMessageVersion::V3))
+            .await.unwrap();
+        assert_eq!(explicit.beacon_id, id);
+        assert_eq!(
+            (explicit.transmission.message_version, explicit.transmission.interval_ms),
+            (BeaconMessageVersion::V3, 800)
+        );
+    }
+
+    // Regression: tracking memory deadlocked.
+    #[tokio::test]
+    async fn memory_cleanup_does_not_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_state(&dir);
+        manager.create_beacon(None, create_test_position(), None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), manager.force_memory_cleanup())
+            .await.expect("memory cleanup deadlocked").unwrap();
+        assert_eq!(manager.get_memory_breakdown().await.unwrap().beacon_count, 1);
+    }
+
+    #[tokio::test]
+    async fn sound_speed_out_of_range_is_refused() {
+        let mut manager = EmulatorManager::new("test_channel");
+        assert!(matches!(manager.set_sound_speed(1000.0), Err(EmulatorError::ConfigError(_))));
+        manager.set_sound_speed(1450.0).unwrap();
+        manager.start_ipc_server(Some(0)).await.unwrap();
+        assert_ne!(manager.get_ipc_server_port(), Some(0));
+        manager.stop_ipc_server().await.unwrap();
     }
 
     #[tokio::test]

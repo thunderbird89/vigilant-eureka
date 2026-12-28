@@ -512,12 +512,11 @@ impl OptimizationManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
 
     #[test]
     fn test_anchor_cache_basic() {
         let mut cache = AnchorDataCache::new(1000, 5);
-        let message = CompactAnchorMessage::new(1, 1000, 32.0, 45.0, 10.0, 255);
+        let message = CompactAnchorMessage::new(1, 1000, 32.0, 45.0, 10.0, 255).unwrap();
         
         cache.insert(1, message);
         assert!(cache.get(1).is_some());
@@ -526,13 +525,13 @@ mod tests {
 
     #[test]
     fn test_anchor_cache_expiration() {
-        let mut cache = AnchorDataCache::new(50, 5); // 50ms expiration
-        let message = CompactAnchorMessage::new(1, 1000, 32.0, 45.0, 10.0, 255);
+        let mut cache = AnchorDataCache::new(1000, 5);
+        let message = CompactAnchorMessage::new(1, 1000, 32.0, 45.0, 10.0, 255).unwrap();
         
         cache.insert(1, message);
         assert!(cache.get(1).is_some());
         
-        thread::sleep(Duration::from_millis(60));
+        cache.cache.get_mut(&1).unwrap().timestamp -= Duration::from_millis(1001);
         assert!(cache.get(1).is_none()); // Should be expired
     }
 
@@ -593,9 +592,9 @@ mod tests {
     fn test_cache_lru_eviction() {
         let mut cache = AnchorDataCache::new(10000, 2); // Max 2 entries
         
-        let msg1 = CompactAnchorMessage::new(1, 1000, 32.0, 45.0, 10.0, 255);
-        let msg2 = CompactAnchorMessage::new(2, 1001, 32.1, 45.1, 10.1, 254);
-        let msg3 = CompactAnchorMessage::new(3, 1002, 32.2, 45.2, 10.2, 253);
+        let msg1 = CompactAnchorMessage::new(1, 1000, 32.0, 45.0, 10.0, 255).unwrap();
+        let msg2 = CompactAnchorMessage::new(2, 1001, 32.1, 45.1, 10.1, 254).unwrap();
+        let msg3 = CompactAnchorMessage::new(3, 1002, 32.2, 45.2, 10.2, 253).unwrap();
         
         cache.insert(1, msg1);
         cache.insert(2, msg2);

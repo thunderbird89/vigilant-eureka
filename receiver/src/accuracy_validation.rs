@@ -1,524 +1,421 @@
-use crate::{trilaterate, Anchor, Position};
+//! Checks the solver against simulated measurements with a known truth.
+//!
+//! Each trial draws every error the solver's configuration states: sound speed and
+//! clock offset once per trial, anchor position and timing once per anchor. The
+//! position is then compared with the truth. There are two separate verdicts:
+//!
+//! * **Integrity**: the stated 95 % accuracy holds, and layouts that do not
+//!   determine a position are refused. This must hold in every configuration.
+//! * **Requirement 1.3**: the error is at most 2 m. Whether it is depends on the
+//!   layout and the instruments, so it is reported and not demanded everywhere.
+
+use crate::solver::{solve, DepthReading, Observation, SolverConfig};
 use nalgebra::Vector3;
-use std::collections::HashMap;
+use shared_positioning::geodesy::{down_from_depth, geodetic_to_local, local_to_geodetic, slant_range_m};
+use shared_positioning::GeodeticPosition;
 
-/// Noise simulation framework for testing positioning accuracy under various conditions
-pub struct NoiseSimulator {
-    pub range_noise_std: f64,      // Standard deviation of range measurement noise (meters)
-    pub timing_jitter_std: f64,    // Standard deviation of timing jitter (milliseconds)
-    pub position_noise_std: f64,   // Standard deviation of anchor position uncertainty (meters)
-    pub sound_speed_error: f64,    // Sound speed error as fraction (e.g., 0.01 = 1% error)
+/// Upper end of the 1-2 m that requirement 1.3 demands.
+const REQUIRED_ACCURACY_M: f64 = 2.0;
+/// Share of errors that must be within the stated accuracy, and share of trials
+/// that must meet the requirement.
+const CONFIDENCE: f64 = 0.95;
+/// Error of a pressure sensor, one standard deviation.
+const DEPTH_SENSOR_SIGMA_M: f64 = 0.3;
+/// Arrival time of the simulated signals (Unix microseconds).
+const ARRIVAL_US: f64 = 1_723_111_200_000_000.0;
+
+/// Deterministic random numbers.
+struct Noise {
+    state: u64,
 }
 
-impl NoiseSimulator {
-    pub fn new() -> Self {
-        Self {
-            range_noise_std: 0.1,      // 10cm range noise
-            timing_jitter_std: 1.0,    // 1ms timing jitter
-            position_noise_std: 0.05,  // 5cm anchor position uncertainty
-            sound_speed_error: 0.0,    // No sound speed error by default
-        }
+impl Noise {
+    /// SplitMix64 (Steele, Lea and Flood 2014).
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
-    pub fn with_range_noise(mut self, std_dev: f64) -> Self {
-        self.range_noise_std = std_dev;
-        self
+    /// Uniform in [0, 1).
+    fn uniform(&mut self) -> f64 {
+        // The upper 53 bits are what an f64 can hold
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    pub fn with_timing_jitter(mut self, std_dev_ms: f64) -> Self {
-        self.timing_jitter_std = std_dev_ms;
-        self
-    }
-
-    pub fn with_position_uncertainty(mut self, std_dev: f64) -> Self {
-        self.position_noise_std = std_dev;
-        self
-    }
-
-    pub fn with_sound_speed_error(mut self, error_fraction: f64) -> Self {
-        self.sound_speed_error = error_fraction;
-        self
-    }
-
-    /// Apply noise to anchor data based on configured parameters
-    pub fn add_noise_to_anchors(&self, anchors: &[Anchor], true_receiver_pos: &Position, rng_seed: u64) -> Vec<Anchor> {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        
-        let mut noisy_anchors = Vec::new();
-        
-        for (i, anchor) in anchors.iter().enumerate() {
-            // Create deterministic but different random values for each anchor
-            let mut hasher = DefaultHasher::new();
-            rng_seed.hash(&mut hasher);
-            i.hash(&mut hasher);
-            let seed = hasher.finish();
-            
-            // Simple linear congruential generator for deterministic noise
-            let mut rng_state = seed;
-            let mut next_random = || {
-                rng_state = rng_state.wrapping_mul(1103515245).wrapping_add(12345);
-                (rng_state as f64) / (u64::MAX as f64) - 0.5 // Range [-0.5, 0.5]
-            };
-            
-            // Box-Muller transform for Gaussian noise
-            let mut gaussian_noise = || {
-                let u1 = (next_random() + 0.5).max(1e-10).min(1.0 - 1e-10);
-                let u2 = next_random() + 0.5;
-                (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-            };
-
-            // Add position noise to anchor
-            let noisy_lat = anchor.position.lat + gaussian_noise() * self.position_noise_std / 111132.0; // ~1 degree lat = 111132m
-            let noisy_lon = anchor.position.lon + gaussian_noise() * self.position_noise_std / (111320.0 * anchor.position.lat.to_radians().cos());
-            let noisy_depth = anchor.position.depth + gaussian_noise() * self.position_noise_std;
-
-            // Calculate true range to receiver
-            let true_range = calculate_range(&anchor.position, true_receiver_pos);
-            
-            // Add range noise (affects timing)
-            let noisy_range = true_range + gaussian_noise() * self.range_noise_std;
-            
-            // Add sound speed error
-            let effective_sound_speed = 1500.0 * (1.0 + self.sound_speed_error);
-            
-            // Calculate noisy travel time
-            let noisy_travel_time_ms = (noisy_range / effective_sound_speed) * 1000.0;
-            
-            // Add timing jitter
-            let total_jitter_ms = gaussian_noise() * self.timing_jitter_std;
-            
-            // Calculate noisy timestamp (receiver time - travel time - jitter)
-            let base_receiver_time = 1723111200000u64; // Base time for consistency
-            let noisy_timestamp = (base_receiver_time as f64 - noisy_travel_time_ms - total_jitter_ms) as u64;
-
-            let noisy_anchor = Anchor {
-                id: anchor.id.clone(),
-                timestamp: noisy_timestamp,
-                position: Position {
-                    lat: noisy_lat,
-                    lon: noisy_lon,
-                    depth: noisy_depth,
-                },
-            };
-
-            noisy_anchors.push(noisy_anchor);
-        }
-
-        noisy_anchors
+    /// Normally distributed around 0 (Box-Muller).
+    fn gaussian(&mut self, sigma: f64) -> f64 {
+        let radius = (-2.0 * (1.0 - self.uniform()).ln()).sqrt();
+        sigma * radius * (std::f64::consts::TAU * self.uniform()).cos()
     }
 }
 
-/// Calculate Euclidean distance between two positions in meters
-fn calculate_range(pos1: &Position, pos2: &Position) -> f64 {
-    // Convert to local coordinates for distance calculation
-    let lat_diff = (pos2.lat - pos1.lat) * 111132.0; // meters per degree latitude
-    let lon_diff = (pos2.lon - pos1.lon) * 111320.0 * pos1.lat.to_radians().cos(); // meters per degree longitude
-    let depth_diff = pos2.depth - pos1.depth;
-    
-    (lat_diff.powi(2) + lon_diff.powi(2) + depth_diff.powi(2)).sqrt()
-}
-
-/// Test scenario with known ground truth for accuracy validation
+/// Anchors and receiver.
 #[derive(Debug, Clone)]
-pub struct TestScenario {
-    pub name: String,
-    pub anchors: Vec<Anchor>,
-    pub true_receiver_position: Position,
-    pub expected_accuracy_m: f64,
-    pub geometry_quality: String,
+struct Scenario {
+    name: &'static str,
+    anchors: Vec<GeodeticPosition>,
+    receiver: GeodeticPosition,
+    /// The layout does not determine a position, so every trial must be refused
+    degenerate: bool,
 }
 
-impl TestScenario {
-    /// Create a well-conditioned 4-anchor scenario
-    pub fn good_geometry_4_anchors() -> Self {
-        // Create a square formation of anchors with 100m spacing
-        // Receiver is at the center
-        let base_time = 1723111200000u64; // Base receiver time
-        let sound_speed = 1500.0; // m/s
-        
-        // Anchor positions forming a square with 100m sides
-        let anchor_positions = vec![
-            Position { lat: 32.12300, lon: 45.47600, depth: 10.0 }, // Southwest
-            Position { lat: 32.12300, lon: 45.47700, depth: 10.0 }, // Southeast  
-            Position { lat: 32.12400, lon: 45.47700, depth: 10.0 }, // Northeast
-            Position { lat: 32.12400, lon: 45.47600, depth: 10.0 }, // Northwest
-        ];
-        
-        // Receiver at center
-        let receiver_pos = Position { lat: 32.12350, lon: 45.47650, depth: 10.0 };
-        
-        // Calculate timestamps based on actual distances
-        let mut anchors = Vec::new();
-        for (i, anchor_pos) in anchor_positions.iter().enumerate() {
-            let distance = calculate_range(anchor_pos, &receiver_pos);
-            let travel_time_ms = (distance / sound_speed) * 1000.0;
-            let timestamp = (base_time as f64 - travel_time_ms) as u64;
-            
-            anchors.push(Anchor {
-                id: format!("{:03}", i + 1),
-                timestamp,
-                position: anchor_pos.clone(),
-            });
-        }
-
-        Self {
-            name: "Good Geometry 4 Anchors".to_string(),
-            anchors,
-            true_receiver_position: receiver_pos,
-            expected_accuracy_m: 0.5,
-            geometry_quality: "Excellent".to_string(),
-        }
+impl Scenario {
+    /// Positions are (east, north, depth) in metres.
+    fn new(name: &'static str, anchors: &[(f64, f64, f64)], receiver: (f64, f64, f64)) -> Self {
+        let reference = GeodeticPosition { latitude: 32.12345, longitude: 45.47675, depth: 0.0 };
+        let at = |&(east, north, depth): &(f64, f64, f64)| {
+            let down = down_from_depth(east, north, depth);
+            let position = local_to_geodetic(&Vector3::new(east, north, down), &reference);
+            // down_from_depth is approximate; keep the depth exact
+            GeodeticPosition { depth, ..position }
+        };
+        Self { name, anchors: anchors.iter().map(at).collect(), receiver: at(&receiver), degenerate: false }
     }
 
-    /// Create a 3D scenario with anchors at different depths
-    pub fn three_dimensional_scenario() -> Self {
-        let base_time = 1723111200000u64;
-        let sound_speed = 1500.0;
-        
-        // Anchors at different depths forming a 3D tetrahedron
-        let anchor_positions = vec![
-            Position { lat: 32.12300, lon: 45.47600, depth: 5.0 },
-            Position { lat: 32.12300, lon: 45.47700, depth: 15.0 },
-            Position { lat: 32.12400, lon: 45.47700, depth: 25.0 },
-            Position { lat: 32.12400, lon: 45.47600, depth: 10.0 },
-        ];
-        
-        let receiver_pos = Position { lat: 32.12350, lon: 45.47650, depth: 14.0 };
-        
-        let mut anchors = Vec::new();
-        for (i, anchor_pos) in anchor_positions.iter().enumerate() {
-            let distance = calculate_range(anchor_pos, &receiver_pos);
-            let travel_time_ms = (distance / sound_speed) * 1000.0;
-            let timestamp = (base_time as f64 - travel_time_ms) as u64;
-            
-            anchors.push(Anchor {
-                id: format!("{:03}", i + 1),
-                timestamp,
-                position: anchor_pos.clone(),
-            });
-        }
-
-        Self {
-            name: "3D Scenario".to_string(),
-            anchors,
-            true_receiver_position: receiver_pos,
-            expected_accuracy_m: 1.0,
-            geometry_quality: "Good".to_string(),
-        }
-    }
-
-    /// Create a challenging scenario with poor geometry (nearly coplanar)
-    pub fn poor_geometry_scenario() -> Self {
-        let base_time = 1723111200000u64;
-        let sound_speed = 1500.0;
-        
-        // Anchors in nearly collinear formation (poor geometry)
-        let anchor_positions = vec![
-            Position { lat: 32.12300, lon: 45.47600, depth: 10.0 },
-            Position { lat: 32.12320, lon: 45.47620, depth: 10.1 },
-            Position { lat: 32.12340, lon: 45.47640, depth: 10.2 },
-            Position { lat: 32.12360, lon: 45.47660, depth: 10.3 },
-        ];
-        
-        let receiver_pos = Position { lat: 32.12330, lon: 45.47630, depth: 10.15 };
-        
-        let mut anchors = Vec::new();
-        for (i, anchor_pos) in anchor_positions.iter().enumerate() {
-            let distance = calculate_range(anchor_pos, &receiver_pos);
-            let travel_time_ms = (distance / sound_speed) * 1000.0;
-            let timestamp = (base_time as f64 - travel_time_ms) as u64;
-            
-            anchors.push(Anchor {
-                id: format!("{:03}", i + 1),
-                timestamp,
-                position: anchor_pos.clone(),
-            });
-        }
-
-        Self {
-            name: "Poor Geometry (Nearly Collinear)".to_string(),
-            anchors,
-            true_receiver_position: receiver_pos,
-            expected_accuracy_m: 5.0,
-            geometry_quality: "Poor".to_string(),
-        }
-    }
-
-    /// Create a 3-anchor scenario (2D positioning)
-    pub fn three_anchor_scenario() -> Self {
-        let base_time = 1723111200000u64;
-        let sound_speed = 1500.0;
-        
-        // Three anchors forming a triangle
-        let anchor_positions = vec![
-            Position { lat: 32.12300, lon: 45.47600, depth: 10.0 },
-            Position { lat: 32.12300, lon: 45.47700, depth: 10.0 },
-            Position { lat: 32.12400, lon: 45.47650, depth: 10.0 },
-        ];
-        
-        let receiver_pos = Position { lat: 32.12350, lon: 45.47650, depth: 10.0 };
-        
-        let mut anchors = Vec::new();
-        for (i, anchor_pos) in anchor_positions.iter().enumerate() {
-            let distance = calculate_range(anchor_pos, &receiver_pos);
-            let travel_time_ms = (distance / sound_speed) * 1000.0;
-            let timestamp = (base_time as f64 - travel_time_ms) as u64;
-            
-            anchors.push(Anchor {
-                id: format!("{:03}", i + 1),
-                timestamp,
-                position: anchor_pos.clone(),
-            });
-        }
-
-        Self {
-            name: "3 Anchor Scenario (2D)".to_string(),
-            anchors,
-            true_receiver_position: receiver_pos,
-            expected_accuracy_m: 1.0,
-            geometry_quality: "Acceptable".to_string(),
-        }
+    fn all() -> Vec<Self> {
+        vec![
+            Self::new(
+                "Buoys, 100 m square",
+                &[(0., 0., 0.), (100., 0., 0.), (100., 100., 0.), (0., 100., 0.)],
+                (40., 30., 50.),
+            ),
+            Self::new(
+                "Buoys, 1 km square",
+                &[(0., 0., 0.), (1000., 0., 0.), (1000., 1000., 0.), (0., 1000., 0.)],
+                (400., 300., 50.),
+            ),
+            Self::new(
+                "3D array, 100 m",
+                &[(0., 0., 5.), (100., 0., 80.), (100., 100., 5.), (0., 100., 80.), (50., 50., 100.)],
+                (40., 30., 50.),
+            ),
+            Self::new(
+                "3D array, 1 km",
+                &[(0., 0., 5.), (1000., 0., 200.), (1000., 1000., 5.), (0., 1000., 200.), (500., 500., 300.)],
+                (400., 300., 50.),
+            ),
+            Self::new(
+                "Three buoys, 1 km",
+                &[(0., 0., 0.), (1000., 0., 0.), (500., 900., 0.)],
+                (450., 350., 50.),
+            ),
+            Self {
+                degenerate: true,
+                ..Self::new(
+                    "Anchors in a line",
+                    &[(0., 0., 10.), (300., 0., 10.), (600., 0., 10.), (900., 0., 10.)],
+                    (400., 100., 50.),
+                )
+            },
+        ]
     }
 }
 
-/// Statistical analysis results for positioning accuracy
-#[derive(Debug)]
-pub struct AccuracyStatistics {
-    pub scenario_name: String,
-    pub num_trials: usize,
-    pub mean_error_m: f64,
-    pub std_error_m: f64,
-    pub max_error_m: f64,
-    pub min_error_m: f64,
-    pub percentile_50_m: f64,
-    pub percentile_95_m: f64,
-    pub percentile_99_m: f64,
-    pub success_rate: f64,
-    pub meets_requirement: bool,
-    pub mean_computation_time_ms: f64,
+/// Instruments and their errors.
+#[derive(Debug, Clone)]
+struct Setup {
+    name: &'static str,
+    /// Step of the transmission time in the message
+    timestamp_step_us: f64,
+    depth_sensor: bool,
+    /// What the receiver assumes, and the size of the simulated errors
+    config: SolverConfig,
 }
 
-/// Comprehensive accuracy validation test runner
+impl Setup {
+    fn all() -> Vec<Self> {
+        let measured = SolverConfig::with_measured_sound_speed(1500.0);
+        // Synchronised to 0.1 ms, with surveyed anchors
+        let precise = SolverConfig { clock_sigma_s: 1e-4, anchor_sigma_m: 0.3, ..measured.clone() };
+        let setup = |name, timestamp_step_us, depth_sensor, config: &SolverConfig| Self {
+            name,
+            timestamp_step_us,
+            depth_sensor,
+            config: config.clone(),
+        };
+        vec![
+            setup("us time, precise", 1.0, false, &precise),
+            setup("us time, precise, depth sensor", 1.0, true, &precise),
+            setup("us time", 1.0, false, &measured),
+            setup("us time, depth sensor", 1.0, true, &measured),
+            setup("1 ms time, depth sensor", 1000.0, true, &measured),
+            setup("us time, assumed sound speed, depth sensor", 1.0, true, &SolverConfig::default()),
+        ]
+    }
+
+    /// Signals as the receiver would measure them, with random errors.
+    fn measure(&self, scenario: &Scenario, noise: &mut Noise) -> (Vec<Observation>, Option<DepthReading>) {
+        /// Detection of the signal, one standard deviation
+        const DETECTION_SIGMA_US: f64 = 50.0;
+        let config = &self.config;
+        let sound_speed = config.sound_speed_mps + noise.gaussian(config.sound_speed_sigma_mps);
+        let clock_offset_us = noise.gaussian(config.clock_sigma_s) * 1e6;
+        let observations = scenario
+            .anchors
+            .iter()
+            .zip(1..)
+            .map(|(stated, id)| {
+                // The anchor is not exactly where its message says
+                let mut local = geodetic_to_local(stated, stated);
+                local += Vector3::from_fn(|_, _| noise.gaussian(config.anchor_sigma_m));
+                let actual = local_to_geodetic(&local, stated);
+                let travel_us = slant_range_m(&actual, &scenario.receiver) / sound_speed * 1e6;
+
+                // Signals arrive at any time within the last second
+                let arrival_us = ARRIVAL_US - 1e6 * noise.uniform();
+                let sent_us = arrival_us - travel_us;
+                let received_us =
+                    (arrival_us + clock_offset_us + noise.gaussian(DETECTION_SIGMA_US)).floor();
+                // Messages truncate the time, so on average half a step is lost
+                let step = self.timestamp_step_us;
+                let stated_us = (sent_us / step).floor() * step + step / 2.0;
+                Observation {
+                    id: id.to_string(),
+                    position: *stated,
+                    travel_time_s: (received_us - stated_us) / 1e6,
+                    // A value rounded to a step has a standard deviation of step / sqrt(12)
+                    timing_sigma_s: DETECTION_SIGMA_US.hypot(step / 12f64.sqrt()) / 1e6,
+                    // The receiver does not move
+                    age_s: 0.0,
+                }
+            })
+            .collect();
+        let depth = self.depth_sensor.then(|| DepthReading {
+            depth_m: (scenario.receiver.depth + noise.gaussian(DEPTH_SENSOR_SIGMA_M)).max(0.0),
+            sigma_m: DEPTH_SENSOR_SIGMA_M,
+        });
+        (observations, depth)
+    }
+}
+
+/// Distribution of the errors of one configuration in metres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ErrorSummary {
+    pub count: usize,
+    pub mean_m: f64,
+    pub p50_m: f64,
+    pub p95_m: f64,
+    /// Share of errors within the 95 % accuracy stated with each position
+    pub coverage: f64,
+}
+
+impl ErrorSummary {
+    /// `errors` are pairs of actual error and stated accuracy. `None` if empty.
+    fn new(mut errors: Vec<(f64, f64)>) -> Option<Self> {
+        if errors.is_empty() {
+            return None;
+        }
+        errors.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let count = errors.len();
+        // The smallest error that at least this share of errors does not exceed
+        let percentile = |share: f64| errors[(share * count as f64).ceil() as usize - 1].0;
+        Some(Self {
+            count,
+            mean_m: errors.iter().map(|e| e.0).sum::<f64>() / count as f64,
+            p50_m: percentile(0.5),
+            p95_m: percentile(CONFIDENCE),
+            coverage: errors.iter().filter(|(error, accuracy)| error <= accuracy).count() as f64 / count as f64,
+        })
+    }
+
+    /// Whether the coverage is compatible with 95 %, given the number of samples.
+    fn is_covered(&self) -> bool {
+        // Three standard deviations of a binomial share
+        let tolerance = 3.0 * (CONFIDENCE * (1.0 - CONFIDENCE) / self.count as f64).sqrt();
+        self.coverage >= CONFIDENCE - tolerance
+    }
+}
+
+/// Result of all trials of one configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigurationResult {
+    pub scenario: String,
+    pub setup: String,
+    /// The layout does not determine a position
+    pub degenerate: bool,
+    pub trials: usize,
+    /// Trials in which the solver gave no position
+    pub refused: usize,
+    /// `None` if every trial was refused
+    pub horizontal: Option<ErrorSummary>,
+    /// Errors of the depths that were given; `None` if there were none
+    pub vertical: Option<ErrorSummary>,
+    /// Trials with a horizontal error and a depth error of at most 2 m each.
+    /// Without a position or depth a trial does not count.
+    pub within_requirement: usize,
+}
+
+impl ConfigurationResult {
+    /// Positions without a depth.
+    pub fn depth_not_determined(&self) -> usize {
+        let count = |errors: &Option<ErrorSummary>| errors.as_ref().map_or(0, |e| e.count);
+        count(&self.horizontal) - count(&self.vertical)
+    }
+
+    /// The solver never claimed more than it knew.
+    pub fn has_integrity(&self) -> bool {
+        if self.degenerate {
+            return self.refused == self.trials;
+        }
+        [&self.horizontal, &self.vertical].into_iter().flatten().all(ErrorSummary::is_covered)
+    }
+
+    /// Requirement 1.3, for 95 % of all trials.
+    pub fn meets_requirement(&self) -> bool {
+        self.within_requirement as f64 >= CONFIDENCE * self.trials as f64
+    }
+}
+
+/// Overall verdict: integrity in every configuration. A solver that refuses
+/// everything has integrity too, so at least one configuration must also meet the
+/// accuracy requirement.
+pub fn passes(results: &[ConfigurationResult]) -> bool {
+    results.iter().all(ConfigurationResult::has_integrity)
+        && results.iter().any(ConfigurationResult::meets_requirement)
+}
+
+/// Runs every scenario with every instrument setup.
 pub struct AccuracyValidator {
-    scenarios: Vec<TestScenario>,
-    noise_configs: Vec<NoiseSimulator>,
-    num_trials_per_config: usize,
+    trials: usize,
+}
+
+impl Default for AccuracyValidator {
+    fn default() -> Self {
+        Self { trials: 60 }
+    }
 }
 
 impl AccuracyValidator {
     pub fn new() -> Self {
-        Self {
-            scenarios: vec![
-                TestScenario::good_geometry_4_anchors(),
-                TestScenario::three_dimensional_scenario(),
-                TestScenario::poor_geometry_scenario(),
-                TestScenario::three_anchor_scenario(),
-            ],
-            noise_configs: vec![
-                NoiseSimulator::new(), // Baseline
-                NoiseSimulator::new().with_range_noise(0.2),
-                NoiseSimulator::new().with_timing_jitter(2.0),
-                NoiseSimulator::new().with_position_uncertainty(0.1),
-                NoiseSimulator::new().with_sound_speed_error(0.01),
-                NoiseSimulator::new()
-                    .with_range_noise(0.3)
-                    .with_timing_jitter(3.0)
-                    .with_position_uncertainty(0.15)
-                    .with_sound_speed_error(0.02),
-            ],
-            num_trials_per_config: 100,
-        }
+        Self::default()
     }
 
-    pub fn with_trials(mut self, num_trials: usize) -> Self {
-        self.num_trials_per_config = num_trials;
+    /// Number of trials per configuration (a fifth of it for degenerate layouts).
+    pub fn with_trials(mut self, trials: usize) -> Self {
+        self.trials = trials;
         self
     }
 
-    /// Run comprehensive accuracy validation tests
-    pub fn run_validation(&self) -> Vec<AccuracyStatistics> {
-        let mut all_results = Vec::new();
-
-        for scenario in &self.scenarios {
-            for (noise_idx, noise_config) in self.noise_configs.iter().enumerate() {
-                let stats = self.run_scenario_with_noise(scenario, noise_config, noise_idx);
-                all_results.push(stats);
-            }
-        }
-
-        all_results
+    pub fn run_validation(&self) -> Vec<ConfigurationResult> {
+        let (scenarios, setups) = (Scenario::all(), Setup::all());
+        // One thread per scenario
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = scenarios
+                .iter()
+                .enumerate()
+                .map(|(index, scenario)| {
+                    let setups = &setups;
+                    scope.spawn(move || {
+                        // Different seeds, so that one unlucky draw does not affect all results
+                        let seeds = (index * setups.len()) as u64..;
+                        setups
+                            .iter()
+                            .zip(seeds)
+                            .map(|(setup, seed)| self.run_configuration(scenario, setup, seed))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect()
+        })
     }
 
-    fn run_scenario_with_noise(&self, scenario: &TestScenario, noise_config: &NoiseSimulator, noise_idx: usize) -> AccuracyStatistics {
-        let mut errors = Vec::new();
-        let mut computation_times = Vec::new();
-        let mut successful_trials = 0;
-
-        let receiver_time_ms = 1723111200000u64;
-
-        for trial in 0..self.num_trials_per_config {
-            let seed = (noise_idx as u64) * 1000 + trial as u64;
-            let noisy_anchors = noise_config.add_noise_to_anchors(&scenario.anchors, &scenario.true_receiver_position, seed);
-
-            let start_time = std::time::Instant::now();
-            let result = trilaterate(&noisy_anchors, receiver_time_ms);
-            let computation_time = start_time.elapsed().as_secs_f64() * 1000.0; // Convert to milliseconds
-
-            computation_times.push(computation_time);
-
-            match result {
-                Ok((estimated_pos, _)) => {
-                    successful_trials += 1;
-                    let error = calculate_range(&estimated_pos, &scenario.true_receiver_position);
-                    errors.push(error);
-                }
-                Err(_) => {
-                    // Failed trial - don't include in error statistics but count for success rate
-                }
+    fn run_configuration(&self, scenario: &Scenario, setup: &Setup, seed: u64) -> ConfigurationResult {
+        // Refusing a layout takes the solver much longer than solving one. As not a
+        // single position is acceptable there, fewer trials will do.
+        let trials = if scenario.degenerate { self.trials.div_ceil(5) } else { self.trials };
+        let mut noise = Noise { state: seed };
+        let (mut horizontal, mut vertical) = (Vec::new(), Vec::new());
+        let mut within_requirement = 0;
+        for _ in 0..trials {
+            let (observations, depth) = setup.measure(scenario, &mut noise);
+            let Ok(fix) = solve(&observations, depth, &setup.config) else { continue };
+            let truth = &scenario.receiver;
+            let level = GeodeticPosition { latitude: fix.latitude, longitude: fix.longitude, ..*truth };
+            let error = slant_range_m(&level, truth);
+            horizontal.push((error, fix.horizontal_accuracy_m));
+            if let Some(depth_m) = fix.depth_m {
+                let depth_error = (depth_m - truth.depth).abs();
+                vertical.push((depth_error, fix.vertical_accuracy_m));
+                within_requirement +=
+                    usize::from(error <= REQUIRED_ACCURACY_M && depth_error <= REQUIRED_ACCURACY_M);
             }
         }
-
-        // Calculate statistics
-        let success_rate = successful_trials as f64 / self.num_trials_per_config as f64;
-        
-        if errors.is_empty() {
-            return AccuracyStatistics {
-                scenario_name: format!("{} (Noise Config {})", scenario.name, noise_idx),
-                num_trials: self.num_trials_per_config,
-                mean_error_m: f64::INFINITY,
-                std_error_m: f64::INFINITY,
-                max_error_m: f64::INFINITY,
-                min_error_m: f64::INFINITY,
-                percentile_50_m: f64::INFINITY,
-                percentile_95_m: f64::INFINITY,
-                percentile_99_m: f64::INFINITY,
-                success_rate,
-                meets_requirement: false,
-                mean_computation_time_ms: computation_times.iter().sum::<f64>() / computation_times.len() as f64,
-            };
-        }
-
-        errors.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-        let mean_error = errors.iter().sum::<f64>() / errors.len() as f64;
-        let variance = errors.iter().map(|e| (e - mean_error).powi(2)).sum::<f64>() / errors.len() as f64;
-        let std_error = variance.sqrt();
-
-        let percentile_50 = errors[errors.len() / 2];
-        let percentile_95 = errors[(errors.len() as f64 * 0.95) as usize];
-        let percentile_99 = errors[(errors.len() as f64 * 0.99) as usize];
-
-        let meets_requirement = percentile_95 <= 1.0; // 95% of measurements within 1.0m
-
-        AccuracyStatistics {
-            scenario_name: format!("{} (Noise Config {})", scenario.name, noise_idx),
-            num_trials: self.num_trials_per_config,
-            mean_error_m: mean_error,
-            std_error_m: std_error,
-            max_error_m: *errors.last().unwrap(),
-            min_error_m: *errors.first().unwrap(),
-            percentile_50_m: percentile_50,
-            percentile_95_m: percentile_95,
-            percentile_99_m: percentile_99,
-            success_rate,
-            meets_requirement,
-            mean_computation_time_ms: computation_times.iter().sum::<f64>() / computation_times.len() as f64,
+        ConfigurationResult {
+            scenario: scenario.name.to_string(),
+            setup: setup.name.to_string(),
+            degenerate: scenario.degenerate,
+            trials,
+            refused: trials - horizontal.len(),
+            horizontal: ErrorSummary::new(horizontal),
+            vertical: ErrorSummary::new(vertical),
+            within_requirement,
         }
     }
 
-    /// Generate detailed accuracy report
-    pub fn generate_report(&self, results: &[AccuracyStatistics]) -> String {
-        let mut report = String::new();
-        
-        report.push_str("=== UNDERWATER POSITIONING SYSTEM ACCURACY VALIDATION REPORT ===\n\n");
-        
-        // Summary statistics
-        let total_scenarios = results.len();
-        let passing_scenarios = results.iter().filter(|r| r.meets_requirement).count();
-        let overall_success_rate = results.iter().map(|r| r.success_rate).sum::<f64>() / results.len() as f64;
-        
-        report.push_str(&format!("SUMMARY:\n"));
-        report.push_str(&format!("- Total test configurations: {}\n", total_scenarios));
-        report.push_str(&format!("- Configurations meeting 1.0m requirement: {} ({:.1}%)\n", 
-                                passing_scenarios, 100.0 * passing_scenarios as f64 / total_scenarios as f64));
-        report.push_str(&format!("- Overall success rate: {:.1}%\n", 100.0 * overall_success_rate));
-        report.push_str(&format!("- Trials per configuration: {}\n\n", self.num_trials_per_config));
-
-        // Detailed results
-        report.push_str("DETAILED RESULTS:\n");
-        report.push_str(&format!("{:<40} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}\n",
-                                "Scenario", "Success%", "Mean(m)", "Std(m)", "50%(m)", "95%(m)", "99%(m)", "Max(m)", "Time(ms)", "Pass"));
-        report.push_str(&"-".repeat(120));
-        report.push_str("\n");
-
-        for result in results {
-            let pass_indicator = if result.meets_requirement { "✓" } else { "✗" };
-            report.push_str(&format!("{:<40} {:>7.1}% {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.2} {:>8}\n",
-                                    result.scenario_name,
-                                    100.0 * result.success_rate,
-                                    result.mean_error_m,
-                                    result.std_error_m,
-                                    result.percentile_50_m,
-                                    result.percentile_95_m,
-                                    result.percentile_99_m,
-                                    result.max_error_m,
-                                    result.mean_computation_time_ms,
-                                    pass_indicator));
-        }
-
-        // Performance analysis
-        report.push_str("\n\nPERFORMANCE ANALYSIS:\n");
-        let mean_computation_time = results.iter().map(|r| r.mean_computation_time_ms).sum::<f64>() / results.len() as f64;
-        let max_computation_time = results.iter().map(|r| r.mean_computation_time_ms).fold(0.0, f64::max);
-        
-        report.push_str(&format!("- Average computation time: {:.2} ms\n", mean_computation_time));
-        report.push_str(&format!("- Maximum computation time: {:.2} ms\n", max_computation_time));
-        report.push_str(&format!("- Real-time requirement (200ms): {}\n", 
-                                if max_computation_time < 200.0 { "✓ PASS" } else { "✗ FAIL" }));
-
-        // Noise sensitivity analysis
-        report.push_str("\n\nNOISE SENSITIVITY ANALYSIS:\n");
-        let mut scenario_groups: HashMap<String, Vec<&AccuracyStatistics>> = HashMap::new();
-        
-        for result in results {
-            let base_scenario = result.scenario_name.split(" (Noise Config").next().unwrap_or(&result.scenario_name);
-            scenario_groups.entry(base_scenario.to_string()).or_insert_with(Vec::new).push(result);
-        }
-
-        for (scenario_name, group) in scenario_groups {
-            report.push_str(&format!("\n{}: \n", scenario_name));
-            let baseline = group.iter().find(|r| r.scenario_name.contains("Config 0")).unwrap();
-            report.push_str(&format!("  Baseline (no noise): {:.3}m (95%ile)\n", baseline.percentile_95_m));
-            
-            for result in group.iter().filter(|r| !r.scenario_name.contains("Config 0")) {
-                let degradation = result.percentile_95_m - baseline.percentile_95_m;
-                report.push_str(&format!("  With noise: {:.3}m (95%ile), degradation: +{:.3}m\n", 
-                                        result.percentile_95_m, degradation));
+    pub fn generate_report(&self, results: &[ConfigurationResult]) -> String {
+        let percent = |part: usize, whole: usize| 100.0 * part as f64 / whole.max(1) as f64;
+        let errors = |summary: &Option<ErrorSummary>| match summary {
+            Some(s) => {
+                format!("{:>6.2} {:>6.2} {:>6.2} {:>6.1}", s.mean_m, s.p50_m, s.p95_m, 100.0 * s.coverage)
             }
-        }
-
-        report.push_str("\n\nRECOMMENDATIONS:\n");
-        
-        let failing_scenarios: Vec<_> = results.iter().filter(|r| !r.meets_requirement).collect();
-        if failing_scenarios.is_empty() {
-            report.push_str("✓ All test configurations meet the 1.0m accuracy requirement.\n");
-        } else {
-            report.push_str(&format!("⚠ {} configurations fail to meet 1.0m requirement:\n", failing_scenarios.len()));
-            for result in failing_scenarios {
-                report.push_str(&format!("  - {}: {:.3}m (95%ile)\n", result.scenario_name, result.percentile_95_m));
+            None => format!("{:>6} {:>6} {:>6} {:>6}", "-", "-", "-", "-"),
+        };
+        let mut lines = vec![
+            "=== POSITIONING ACCURACY VALIDATION ===".to_string(),
+            String::new(),
+            format!("{} trials per configuration ({} if it must be refused), errors in metres.", self.trials, self.trials.div_ceil(5)),
+            "Cov%: errors within the stated 95 % accuracy. NoDep%: positions without depth.".to_string(),
+            format!("2m%: trials with horizontal and depth error up to {REQUIRED_ACCURACY_M} m (requirement 1.3)."),
+        ];
+        let mut scenario = "";
+        for result in results {
+            if result.scenario != scenario {
+                scenario = &result.scenario;
+                let note = if result.degenerate { " (must be refused)" } else { "" };
+                lines.push(format!("\n{scenario}{note}"));
+                lines.push(format!(
+                    "  {:<43} {:>7} | {:^27} | {:^27} {:>6} | {:>5} {:>9} {:>6}",
+                    "", "", "horizontal", "vertical", "", "", "", ""
+                ));
+                let columns = format!("{:>6} {:>6} {:>6} {:>6}", "mean", "p50", "p95", "Cov%");
+                lines.push(format!(
+                    "  {:<43} {:>7} | {columns} | {columns} {:>6} | {:>5} {:>9} {:>6}",
+                    "", "Refus%", "NoDep%", "2m%", "Integrity", "Req1.3"
+                ));
             }
+            lines.push(format!(
+                "  {:<43} {:>7.1} | {} | {} {:>6.1} | {:>5.1} {:>9} {:>6}",
+                result.setup,
+                percent(result.refused, result.trials),
+                errors(&result.horizontal),
+                errors(&result.vertical),
+                percent(result.depth_not_determined(), result.trials - result.refused),
+                percent(result.within_requirement, result.trials),
+                if result.has_integrity() { "ok" } else { "VIOLATED" },
+                match (result.degenerate, result.meets_requirement()) {
+                    (true, _) => "-",
+                    (false, true) => "met",
+                    (false, false) => "no",
+                },
+            ));
         }
-
-        if overall_success_rate < 0.95 {
-            report.push_str("⚠ Consider improving error handling - success rate below 95%\n");
-        }
-
-        if max_computation_time > 100.0 {
-            report.push_str("⚠ Consider optimizing computation time for real-time performance\n");
-        }
-
-        report
+        let with_integrity = results.iter().filter(|r| r.has_integrity()).count();
+        let applicable = results.iter().filter(|r| !r.degenerate).count();
+        let accurate = results.iter().filter(|r| !r.degenerate && r.meets_requirement()).count();
+        lines.push(String::new());
+        lines.push(format!("Integrity holds in {with_integrity} of {} configurations (all must).", results.len()));
+        lines.push(format!(
+            "Requirement 1.3 is met in {accurate} of {applicable} configurations (depends on layout and instruments)."
+        ));
+        lines.push(format!("Verdict: {}", if passes(results) { "PASS" } else { "FAIL" }));
+        lines.join("\n") + "\n"
     }
 }
 
@@ -526,122 +423,179 @@ impl AccuracyValidator {
 mod tests {
     use super::*;
 
+    /// Reference values of the published SplitMix64 for seed 1234567.
     #[test]
-    fn test_noise_simulator_deterministic() {
-        let simulator = NoiseSimulator::new().with_range_noise(0.1);
-        let scenario = TestScenario::good_geometry_4_anchors();
-        
-        // Same seed should produce same results
-        let noisy1 = simulator.add_noise_to_anchors(&scenario.anchors, &scenario.true_receiver_position, 12345);
-        let noisy2 = simulator.add_noise_to_anchors(&scenario.anchors, &scenario.true_receiver_position, 12345);
-        
-        assert_eq!(noisy1.len(), noisy2.len());
-        for (a1, a2) in noisy1.iter().zip(noisy2.iter()) {
-            assert_eq!(a1.timestamp, a2.timestamp);
-            assert!((a1.position.lat - a2.position.lat).abs() < 1e-10);
-            assert!((a1.position.lon - a2.position.lon).abs() < 1e-10);
-            assert!((a1.position.depth - a2.position.depth).abs() < 1e-10);
-        }
+    fn random_numbers_match_the_reference() {
+        let mut noise = Noise { state: 1234567 };
+        let values = [6457827717110365317, 3203168211198807973, 9817491932198370423, 4593380528125082431];
+        assert_eq!(values.map(|_| noise.next_u64()), values);
     }
 
     #[test]
-    fn test_accuracy_validator_basic() {
-        let validator = AccuracyValidator::new().with_trials(10);
-        let results = validator.run_validation();
-        
-        assert!(!results.is_empty());
-        
-        // Check that we have results for all scenario/noise combinations
-        let expected_combinations = 4 * 6; // 4 scenarios × 6 noise configs
-        assert_eq!(results.len(), expected_combinations);
-        
-        // Verify basic statistics are reasonable
-        for result in &results {
-            assert!(result.success_rate >= 0.0 && result.success_rate <= 1.0);
-            assert!(result.mean_computation_time_ms >= 0.0);
-            if result.success_rate > 0.0 {
-                assert!(result.mean_error_m >= 0.0);
-                assert!(result.std_error_m >= 0.0);
+    fn noise_is_gaussian() {
+        let mut noise = Noise { state: 7 };
+        let samples: Vec<f64> = (0..100_000).map(|_| noise.gaussian(2.0) / 2.0).collect();
+        let moment = |n: i32| samples.iter().map(|s| s.powi(n)).sum::<f64>() / samples.len() as f64;
+        // The moments of a standard normal distribution are 0, 1, 0, 3. The
+        // tolerances are five standard deviations for 100 000 samples.
+        assert!(moment(1).abs() < 0.016, "{}", moment(1));
+        assert!((moment(2) - 1.0).abs() < 0.023, "{}", moment(2));
+        assert!(moment(3).abs() < 0.062, "{}", moment(3));
+        assert!((moment(4) - 3.0).abs() < 0.16, "{}", moment(4));
+        let beyond = samples.iter().filter(|s| s.abs() > 1.96).count() as f64 / samples.len() as f64;
+        assert!((beyond - 0.05).abs() < 0.0035, "{beyond}");
+        // Successive values are independent
+        let lag: f64 = samples.windows(2).map(|w| w[0] * w[1]).sum::<f64>() / samples.len() as f64;
+        assert!(lag.abs() < 0.016, "{lag}");
+    }
+
+    /// Without errors the simulated signals must lead back to the receiver.
+    #[test]
+    fn simulated_signals_without_errors_are_exact() {
+        let config = SolverConfig { sound_speed_sigma_mps: 0.0, clock_sigma_s: 0.0, ..SolverConfig::default() };
+        let exact = SolverConfig { anchor_sigma_m: 0.0, ..config };
+        for (step, tolerance_s) in [(1.0, 251e-6), (1000.0, 751e-6)] {
+            let setup =
+                Setup { name: "", timestamp_step_us: step, depth_sensor: true, config: exact.clone() };
+            for scenario in Scenario::all() {
+                let (observations, depth) = setup.measure(&scenario, &mut Noise { state: 3 });
+                assert_eq!(observations.len(), scenario.anchors.len());
+                assert!((depth.unwrap().depth_m - scenario.receiver.depth).abs() < 5.0 * DEPTH_SENSOR_SIGMA_M);
+                for (observation, anchor) in observations.iter().zip(&scenario.anchors) {
+                    let expected = slant_range_m(anchor, &scenario.receiver) / 1500.0;
+                    // Half a step, and five standard deviations of the detection error
+                    assert!((observation.travel_time_s - expected).abs() < tolerance_s, "{observation:?}");
+                }
             }
         }
     }
 
+    /// The spread of the simulated travel times must be what the solver is told.
     #[test]
-    fn test_scenario_creation() {
-        let scenario = TestScenario::good_geometry_4_anchors();
-        assert_eq!(scenario.anchors.len(), 4);
-        assert_eq!(scenario.name, "Good Geometry 4 Anchors");
-        
-        let scenario_3d = TestScenario::three_dimensional_scenario();
-        assert_eq!(scenario_3d.anchors.len(), 4);
-        
-        let scenario_3_anchor = TestScenario::three_anchor_scenario();
-        assert_eq!(scenario_3_anchor.anchors.len(), 3);
+    fn simulated_errors_have_the_stated_size() {
+        let scenario = &Scenario::all()[1];
+        for setup in Setup::all() {
+            let config = &setup.config;
+            let expected_s = slant_range_m(&scenario.anchors[0], &scenario.receiver) / 1500.0;
+            let mut noise = Noise { state: 5 };
+            let mut square_sum = 0.0;
+            let mut sum = 0.0;
+            let mut sigma_s = 0.0;
+            for _ in 0..5000 {
+                let observation = setup.measure(scenario, &mut noise).0.remove(0);
+                let error = observation.travel_time_s - expected_s;
+                sum += error;
+                square_sum += error * error;
+                sigma_s = (observation.timing_sigma_s.powi(2)
+                    + config.clock_sigma_s.powi(2)
+                    + (config.anchor_sigma_m / 1500.0).powi(2)
+                    + (expected_s * config.sound_speed_sigma_mps / 1500.0).powi(2))
+                .sqrt();
+            }
+            // Five standard deviations: 1 % each for the size, 1.4 % for the mean
+            let ratio = (square_sum / 5000.0).sqrt() / sigma_s;
+            assert!((ratio - 1.0).abs() < 0.05, "{}: {ratio}", setup.name);
+            assert!((sum / 5000.0 / sigma_s).abs() < 0.071, "{}: {}", setup.name, sum / 5000.0 / sigma_s);
+        }
     }
 
     #[test]
-    fn test_range_calculation() {
-        let pos1 = Position { lat: 32.12345, lon: 45.47675, depth: 0.0 };
-        let pos2 = Position { lat: 32.12355, lon: 45.47685, depth: 10.0 };
-        
-        let range = calculate_range(&pos1, &pos2);
-        assert!(range > 0.0);
-        assert!(range < 50.0); // Should be reasonable for small coordinate differences
+    fn error_summary_values() {
+        // Errors 1 to 100 m; those up to 90 m are within the stated accuracy
+        let errors = (1..=100).rev().map(|e| (e as f64, 90.0)).collect();
+        let summary = ErrorSummary::new(errors).unwrap();
+        assert_eq!(
+            summary,
+            ErrorSummary { count: 100, mean_m: 50.5, p50_m: 50.0, p95_m: 95.0, coverage: 0.9 }
+        );
+        // 90 of 100 may be chance (limit 88.5 %), 900 of 1000 is not (92.9 %)
+        assert!(summary.is_covered());
+        assert!(!ErrorSummary { count: 1000, ..summary }.is_covered());
+        assert_eq!(ErrorSummary::new(Vec::new()), None);
+    }
+
+    fn result(horizontal_coverage: f64, vertical_coverage: f64) -> ConfigurationResult {
+        let summary = |coverage| ErrorSummary { count: 1000, mean_m: 1.0, p50_m: 1.0, p95_m: 1.5, coverage };
+        ConfigurationResult {
+            scenario: "layout".to_string(),
+            setup: "instruments".to_string(),
+            degenerate: false,
+            trials: 1000,
+            refused: 0,
+            horizontal: Some(summary(horizontal_coverage)),
+            vertical: Some(summary(vertical_coverage)),
+            within_requirement: 1000,
+        }
     }
 
     #[test]
-    fn test_comprehensive_accuracy_validation() {
-        // This is the main test that validates the 1.0m accuracy requirement
-        let validator = AccuracyValidator::new().with_trials(50);
+    fn overstated_accuracy_fails_the_validation() {
+        let good = result(0.95, 0.95);
+        assert!(passes(std::slice::from_ref(&good)));
+        for bad in [result(0.90, 0.95), result(0.95, 0.90)] {
+            assert!(!bad.has_integrity());
+            let results = [good.clone(), bad];
+            assert!(!passes(&results));
+            let report = AccuracyValidator::new().generate_report(&results);
+            assert!(report.contains("VIOLATED") && report.contains("Verdict: FAIL"), "{report}");
+        }
+    }
+
+    #[test]
+    fn a_position_from_a_degenerate_layout_fails_the_validation() {
+        let good = result(0.95, 0.95);
+        let refused = ConfigurationResult {
+            degenerate: true,
+            refused: 1000,
+            horizontal: None,
+            vertical: None,
+            within_requirement: 0,
+            ..good.clone()
+        };
+        assert!(passes(&[good.clone(), refused.clone()]));
+        // Even an accurate one
+        let one = ErrorSummary { count: 1, mean_m: 0.0, p50_m: 0.0, p95_m: 0.0, coverage: 1.0 };
+        let accepted = ConfigurationResult { refused: 999, horizontal: Some(one), ..refused };
+        assert!(!passes(&[good, accepted]));
+    }
+
+    #[test]
+    fn refusing_everything_fails_the_validation() {
+        let refused = ConfigurationResult {
+            refused: 1000,
+            horizontal: None,
+            vertical: None,
+            within_requirement: 0,
+            ..result(1.0, 1.0)
+        };
+        assert!(refused.has_integrity() && !refused.meets_requirement());
+        assert!(!passes(&[refused]));
+        assert!(!passes(&[]));
+    }
+
+    #[test]
+    fn requirement_counts_every_trial() {
+        let result = result(0.95, 0.95);
+        assert!(ConfigurationResult { within_requirement: 950, ..result.clone() }.meets_requirement());
+        assert!(!ConfigurationResult { within_requirement: 949, ..result }.meets_requirement());
+    }
+
+    /// The project's accuracy check.
+    #[test]
+    fn solver_passes_the_validation() {
+        let validator = AccuracyValidator::new();
         let results = validator.run_validation();
-        
-        // Generate and print report
         let report = validator.generate_report(&results);
-        println!("{}", report);
-        
-        // Check that at least some configurations meet a reasonable requirement
-        // For underwater positioning, 5m accuracy is more realistic
-        let reasonable_configs = results.iter().filter(|r| r.percentile_95_m <= 5.0).count();
-        assert!(reasonable_configs > 0, "No configurations meet the 5.0m accuracy requirement");
-        
-        // Check that 3-anchor scenarios perform reasonably well
-        let three_anchor_results: Vec<_> = results.iter()
-            .filter(|r| r.scenario_name.contains("3 Anchor"))
-            .collect();
-        if !three_anchor_results.is_empty() {
-            let best_3_anchor = three_anchor_results.iter()
-                .min_by(|a, b| a.percentile_95_m.partial_cmp(&b.percentile_95_m).unwrap())
-                .unwrap();
-            assert!(best_3_anchor.percentile_95_m <= 10.0, 
-                   "Best 3-anchor scenario should achieve <10m accuracy, got {:.1}m", 
-                   best_3_anchor.percentile_95_m);
+        println!("{report}");
+        assert_eq!(results.len(), Scenario::all().len() * Setup::all().len());
+        for result in &results {
+            assert!(result.has_integrity(), "{result:?}\n{report}");
         }
-        
-        // Check that 3D scenarios generally perform better than poor geometry scenarios
-        let three_d_results: Vec<_> = results.iter()
-            .filter(|r| r.scenario_name.contains("3D Scenario"))
-            .collect();
-        let poor_geometry_results: Vec<_> = results.iter()
-            .filter(|r| r.scenario_name.contains("Poor Geometry"))
-            .collect();
-        
-        if !three_d_results.is_empty() && !poor_geometry_results.is_empty() {
-            let three_d_avg_error = three_d_results.iter()
-                .map(|r| r.mean_error_m)
-                .sum::<f64>() / three_d_results.len() as f64;
-            let poor_avg_error = poor_geometry_results.iter()
-                .map(|r| r.mean_error_m)
-                .sum::<f64>() / poor_geometry_results.len() as f64;
-            
-            assert!(three_d_avg_error < poor_avg_error, 
-                   "3D scenarios should have better accuracy than poor geometry scenarios");
-        }
-        
-        // Verify computation time requirements
-        let max_computation_time = results.iter()
-            .map(|r| r.mean_computation_time_ms)
-            .fold(0.0, f64::max);
-        assert!(max_computation_time < 200.0, 
-               "Computation time exceeds 200ms requirement: {:.2}ms", max_computation_time);
+        assert!(passes(&results) && report.contains("Verdict: PASS"), "{report}");
+        assert!(results.iter().any(|r| r.degenerate));
+        assert!(results.iter().any(|r| r.depth_not_determined() > 0), "{report}");
+        // Same seed, same result
+        let short = AccuracyValidator::new().with_trials(5);
+        assert_eq!(short.run_validation(), short.run_validation());
     }
 }

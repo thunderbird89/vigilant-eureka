@@ -373,6 +373,8 @@ mod tests {
             north_m: f64::NAN,
             horizontal_accuracy_m: RADIUS_95,
             vertical_accuracy_m: HALF_WIDTH_95,
+            single_fault_horizontal_m: 5.0,
+            single_fault_vertical_m: 5.0,
             condition_number: 1.0,
             hdop: 1.0,
             vdop: 1.0,

@@ -7,3 +7,6 @@ members = [
 ]
 
 edition = "2021"
+# The solver tests compute tens of thousands of positions
+[profile.dev.package.receiver]
+opt-level = 2

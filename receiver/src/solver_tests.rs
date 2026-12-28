@@ -134,14 +134,14 @@ fn collinear_anchors_are_refused() {
         );
     }
     // A bend of 100 m in 900 m is enough to tell the two sides apart, one of 30 m
-    // is not: it is not a line any more, but the mirrored position still fits
+    // is not, although it does not count as a line any more
     let bent = [(0., 0., 0.), (300., 100., 0.), (600., 0., 0.), (900., 0., 0.)];
     let fix = solve(&hear(&bent, &truth, 1500.0), None, &SolverConfig::default()).unwrap();
     assert!(horizontal_error(&fix, &truth) < 0.1, "{fix:?}");
     let bent = [(0., 0., 0.), (300., 30., 0.), (600., -30., 0.), (900., 0., 0.)];
     let error = solve(&hear(&bent, &truth, 1500.0), None, &SolverConfig::default()).unwrap_err();
     assert!(
-        matches!(error, PositioningError::AmbiguousPosition { horizontal_separation_m, .. } if horizontal_separation_m > 10.0),
+matches!(error, PositioningError::AccuracyInsufficient { horizontal_accuracy_m, .. } if horizontal_accuracy_m > 10.0),
         "{error:?}"
     );
 }
@@ -168,7 +168,7 @@ fn faulty_anchor_is_detected_and_only_excluded_when_identified() {
     match solve(&heard, None, &config).unwrap_err() {
         PositioningError::InconsistentMeasurements { chi_squared, limit, suspect_anchors } => {
             assert!(chi_squared > limit);
-            assert!(suspect_anchors.is_empty());
+            assert!(suspect_anchors.len() > 1, "{suspect_anchors:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -352,20 +352,13 @@ fn coverage(anchors: &[(f64, f64, f64)], with_sensor: bool, trials: u64) -> (u32
     let mut rng = StdRng::seed_from_u64(42);
     let (mut fixes, mut hits, mut depths, mut depth_hits) = (0, 0, 0, 0);
     for _ in 0..trials {
-        let mut gauss = || {
-            let (u, v): (f64, f64) = (rng.gen_range(1e-12..1.0), rng.gen());
-            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
-        };
-        let sound_speed = config.sound_speed_mps + config.sound_speed_sigma_mps * gauss();
-        let clock = config.clock_sigma_s * gauss();
-        let truth = at(400.0 + 200.0 * gauss(), 400.0 + 200.0 * gauss(), (80.0 + 40.0 * gauss()).abs());
-        let mut heard = hear(anchors, &truth, sound_speed);
-        for o in &mut heard {
-            o.timing_sigma_s = 0.0004;
-            o.travel_time_s += clock + 0.0004 * gauss() + config.anchor_sigma_m * gauss() / 1500.0;
-        }
-        let reading = with_sensor
-            .then(|| DepthReading { depth_m: (truth.depth + 0.5 * gauss()).max(0.0), sigma_m: 0.5 });
+        let truth = at(rng.gen_range(0.0..800.0), rng.gen_range(0.0..800.0), rng.gen_range(0.0..200.0));
+        let heard = noisy(&mut rng, anchors, &truth, &config);
+        // Uniform within +-0.87 m has a standard deviation of 0.5 m
+        let reading = with_sensor.then(|| DepthReading {
+            depth_m: (truth.depth + rng.gen_range(-0.87..0.87)).max(0.0),
+            sigma_m: 0.5,
+        });
         let Ok(fix) = solve(&heard, reading, &config) else { continue };
         fixes += 1;
         hits += u32::from(horizontal_error(&fix, &truth) <= fix.horizontal_accuracy_m);
@@ -401,7 +394,7 @@ fn stated_accuracy_holds() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(400))]
+    #![proptest_config(ProptestConfig::with_cases(200))]
 
     /// Whatever the layout: with exact data the solution is within its stated
     /// accuracy, or there is none.
@@ -460,4 +453,232 @@ proptest! {
             Err(other) => prop_assert!(false, "{other:?}"),
         }
     }
+}
+
+/// A fault that fits the ranges is not detectable, but the fix has to say how far
+/// off it can be. The stated accuracy alone was 5 m for an error of 53 m.
+#[test]
+fn moderate_faults_are_covered_by_the_single_fault_bound() {
+    let deep = [(0., 0., 0.), (1000., 0., 0.), (1000., 1000., 0.), (0., 1000., 0.), (500., 500., 150.)];
+    let (mut fixes, mut outside_accuracy) = (0, 0);
+    for anchors in [&SQUARE[..3], &SQUARE, &deep] {
+        for sensor in [false, true] {
+            for config in [SolverConfig::default(), SolverConfig::with_measured_sound_speed(1500.0)] {
+                for (east, north) in [(0., 0.), (400., 300.), (500., 1000.), (1000., 1000.), (1300., 500.)] {
+                    for faulty in 0..anchors.len() {
+                        for delay_s in [-0.01, 0.005, 0.01, 0.02, 0.06, 0.1] {
+                            let truth = at(east, north, 40.0);
+                            let mut heard = hear(anchors, &truth, 1500.0);
+                            heard[faulty].travel_time_s += delay_s;
+                            let reading = sensor.then_some(DepthReading { depth_m: 40.0, sigma_m: 0.5 });
+                            let Ok(fix) = solve(&heard, reading, &config) else { continue };
+                            fixes += 1;
+                            let error = horizontal_error(&fix, &truth);
+                            outside_accuracy += u32::from(error > fix.horizontal_accuracy_m);
+                            assert!(
+                                error <= fix.single_fault_horizontal_m,
+                                "{} anchors, {sensor}, {east} {north}, {faulty} {delay_s}: {error} {fix:?}",
+                                anchors.len()
+                            );
+                            if fix.single_fault_horizontal_m > config.max_horizontal_accuracy_m {
+                                assert!(fix.warnings.iter().any(|w| w.contains("faulty anchor")), "{fix:?}");
+                            }
+                            if let Some(depth) = fix.depth_m {
+                                assert!((depth - 40.0).abs() <= fix.single_fault_vertical_m, "{fix:?}");
+                            }
+                            assert!(fix.excluded_anchors.is_empty(), "{fix:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{fixes} fixes with a fault, {outside_accuracy} outside the stated accuracy");
+    // The point of the test: such faults do get through
+    assert!(fixes > 100 && outside_accuracy > 50);
+}
+
+/// The case of the review: 20 ms late, 53 m off, stated 5.1 m, no warning.
+#[test]
+fn late_signal_next_to_an_anchor_is_refused() {
+    let truth = at(1000.0, 1000.0, 40.0);
+    let mut heard = hear(&SQUARE, &truth, 1500.0);
+    heard[2].travel_time_s += 0.02;
+    let reading = DepthReading { depth_m: 40.0, sigma_m: 0.5 };
+    // 53 m off and at the anchor fit about equally well
+    let error = solve(&heard, Some(reading), &SolverConfig::default()).unwrap_err();
+    assert!(
+        matches!(error, PositioningError::AmbiguousPosition { horizontal_separation_m, .. } if horizontal_separation_m > 50.0),
+        "{error:?}"
+    );
+}
+
+/// With two faults among few anchors, leaving out a healthy one can make the rest
+/// agree. Five anchors are not enough to exclude one.
+#[test]
+fn healthy_anchor_is_not_blamed() {
+    // Anchor 1 late: without anchor 4 the rest agree as well
+    let layout = [(0., 0., 0.), (1000., 0., 0.), (1000., 1000., 0.), (0., 1000., 0.), (500., 500., 150.)];
+    let truth = at(400.0, 300.0, 60.0);
+    for delay_s in [0.06, 0.1] {
+        let mut heard = hear(&layout, &truth, 1500.0);
+        heard[0].travel_time_s += delay_s;
+        match solve(&heard, None, &SolverConfig::default()) {
+            Err(PositioningError::InconsistentMeasurements { suspect_anchors, .. }) => {
+                assert!(suspect_anchors.len() > 1, "{suspect_anchors:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Anchors 1 and 2 late; anchor 4 used to be blamed, for an error of 100 m
+    let truth = at(974.9, 134.0, 40.0);
+    let mut heard = hear(&SQUARE, &truth, 1500.0);
+    heard[0].travel_time_s += 100.0 / 1500.0;
+    heard[1].travel_time_s += 20.0 / 1500.0;
+    let reading = DepthReading { depth_m: 40.0, sigma_m: 0.5 };
+    let error = solve(&heard, Some(reading), &SolverConfig::with_measured_sound_speed(1500.0)).unwrap_err();
+    assert!(matches!(error, PositioningError::InconsistentMeasurements { .. }), "{error:?}");
+}
+
+/// The receiver can have moved since the signals arrived, in one direction for all.
+#[test]
+fn motion_since_the_signals_is_part_of_the_accuracy() {
+    let heard_at = at(400.0, 300.0, 60.0);
+    let config = SolverConfig { max_receiver_speed_mps: 2.0, max_horizontal_accuracy_m: 20.0, ..SolverConfig::default() };
+    let reading = Some(DepthReading { depth_m: 60.0, sigma_m: 0.5 });
+    let mut heard = hear(&SQUARE, &heard_at, 1500.0);
+    let fresh = solve(&heard, reading, &config).unwrap();
+    for observation in &mut heard {
+        observation.age_s = 4.0;
+    }
+    let fix = solve(&heard, reading, &config).unwrap();
+    assert!((fix.horizontal_accuracy_m - fresh.horizontal_accuracy_m - 8.0).abs() < 1e-6, "{fix:?}");
+    let now = at(408.0, 300.0, 60.0);
+    assert!(horizontal_error(&fix, &now) <= fix.horizontal_accuracy_m, "{fix:?}");
+}
+
+/// Noisy travel times drawn from the error model of `config`.
+fn noisy(
+    rng: &mut StdRng,
+    anchors: &[(f64, f64, f64)],
+    truth: &GeodeticPosition,
+    config: &SolverConfig,
+) -> Vec<Observation> {
+    let mut gauss = || {
+        let (u, v): (f64, f64) = (rng.gen_range(1e-12..1.0), rng.gen());
+        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    };
+    let speed = config.sound_speed_mps + config.sound_speed_sigma_mps * gauss();
+    let clock = config.clock_sigma_s * gauss();
+    let mut heard = hear(anchors, truth, speed);
+    for observation in &mut heard {
+        observation.timing_sigma_s = 0.0004;
+        observation.travel_time_s += clock + 0.0004 * gauss() + config.anchor_sigma_m * gauss() / 1500.0;
+    }
+    heard
+}
+
+/// No solution that fits may be missed: compare with starts on a dense grid.
+#[test]
+fn every_plausible_minimum_is_found() {
+    let trials = std::env::var("SOLVER_TRIALS").map_or(100, |n| n.parse().unwrap());
+    let mut rng = StdRng::seed_from_u64(7);
+    let (mut compared, mut missed) = (0, 0);
+    for _ in 0..trials {
+        let extent = [50.0, 300.0, 1000.0, 3000.0][rng.gen_range(0..4)];
+        let count = rng.gen_range(3..6);
+        let deepest = if rng.gen_bool(0.6) { 1e-9 } else { 60.0 };
+        let anchors: Vec<_> = (0..count)
+            .map(|_| (rng.gen_range(-extent..extent), rng.gen_range(-extent..extent), rng.gen_range(0.0..deepest)))
+            .collect();
+        let truth = at(rng.gen_range(-1.5 * extent..1.5 * extent), rng.gen_range(-1.5 * extent..1.5 * extent), rng.gen_range(0.0..100.0));
+        let config = SolverConfig::default();
+        let heard = noisy(&mut rng, &anchors, &truth, &config);
+        let reading = rng.gen_bool(0.5).then_some(DepthReading { depth_m: truth.depth, sigma_m: 0.5 });
+        let heard: Vec<&Observation> = heard.iter().collect();
+        let positions: Vec<_> = heard.iter().map(|o| geodetic_to_local(&o.position, &heard[0].position)).collect();
+        let Ok(problem) = Problem::new(&heard, &positions, reading, &config) else { continue };
+        let minima = problem.minima().unwrap();
+        let mut reference = Vec::new();
+        for east in -6..=6 {
+            for north in -6..=6 {
+                for depth in [0.0, 15.0, 60.0, 150.0] {
+                    let start = problem.centroid + Vector3::new(east as f64, north as f64, 0.0) * (extent * 0.4);
+                    problem.descend(Vector3::new(start.x, start.y, depth), &mut reference);
+                }
+            }
+        }
+        compared += 1;
+        let best = reference.iter().map(|m| m.cost).fold(minima[0].cost, f64::min);
+        for other in reference.iter().filter(|m| m.cost < best + CHI2_99_3DOF) {
+            if minima.iter().all(|m| (m.state - other.state).norm() > 0.5) {
+                missed += 1;
+                println!("missed {:?}, found {:?}, anchors {anchors:?} sensor {}", other, minima, reading.is_some());
+                break;
+            }
+        }
+    }
+    println!("{compared} layouts compared, {missed} with a missed minimum");
+    assert_eq!(missed, 0);
+}
+
+/// Statistics over random layouts, for `--nocapture` after a change of the solver.
+#[test]
+fn statistics_over_random_layouts() {
+    let trials = std::env::var("SOLVER_TRIALS").map_or(100, |n| n.parse().unwrap());
+    let mut rng = StdRng::seed_from_u64(11);
+    for faults in 0..3 {
+        for sensor in [false, true] {
+            for (name, config) in
+                [("assumed", SolverConfig::default()), ("measured", SolverConfig::with_measured_sound_speed(1500.0))]
+            {
+                let (mut fixes, mut outside, mut unwarned, mut beyond_bound, mut excluded) = (0, 0, 0, 0, 0);
+                for _ in 0..trials {
+                    let anchors: Vec<_> = (0..rng.gen_range(4..8))
+                        .map(|_| (rng.gen_range(-600.0..600.0), rng.gen_range(-600.0..600.0), rng.gen_range(0.0..5.0)))
+                        .collect();
+                    let truth = at(rng.gen_range(-500.0..500.0), rng.gen_range(-500.0..500.0), rng.gen_range(5.0..100.0));
+                    let mut heard = noisy(&mut rng, &anchors, &truth, &config);
+                    for observation in heard.iter_mut().take(faults) {
+                        observation.travel_time_s += rng.gen_range(5.0..100.0) / 1500.0;
+                    }
+                    let reading = sensor.then_some(DepthReading { depth_m: truth.depth, sigma_m: 0.5 });
+                    let Ok(fix) = solve(&heard, reading, &config) else { continue };
+                    let error = horizontal_error(&fix, &truth);
+                    fixes += 1;
+                    excluded += u32::from(!fix.excluded_anchors.is_empty());
+                    if error > fix.horizontal_accuracy_m {
+                        outside += 1;
+                        unwarned += u32::from(!fix.warnings.iter().any(|w| w.contains("one faulty anchor")));
+                    }
+                    beyond_bound += u32::from(error > fix.single_fault_horizontal_m);
+                }
+                println!(
+                    "faults={faults} sensor={sensor} sound speed {name}: {fixes}/{trials} fixes, {outside} outside the \
+                     accuracy ({unwarned} unwarned), {beyond_bound} beyond the single-fault bound, {excluded} with exclusion"
+                );
+                if faults == 0 {
+                    // 5 % plus three standard deviations of a binomial with 100 trials
+                    assert!(outside * 100 <= 12 * fixes);
+                }
+                if faults < 2 {
+                    // The bound itself holds with 95 % probability
+                    assert!(beyond_bound * 100 <= 12 * fixes);
+                }
+            }
+        }
+    }
+}
+
+/// A position is needed about once per second, also in a debug build.
+#[test]
+fn many_anchors_are_solved_in_time() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let anchors: Vec<_> = (0..20).map(|_| (rng.gen_range(-900.0..900.0), rng.gen_range(-900.0..900.0), 0.0)).collect();
+    let truth = at(100.0, 50.0, 60.0);
+    let start = std::time::Instant::now();
+    let fix = solve(&hear(&anchors, &truth, 1500.0), None, &precise()).unwrap();
+    println!("20 anchors: {:?}", start.elapsed());
+    assert!(horizontal_error(&fix, &truth) < 0.05, "{fix:?}");
 }

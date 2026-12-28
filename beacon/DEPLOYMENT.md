@@ -91,12 +91,17 @@ beacon deploy generate-configs \
 }
 ```
 
+`"deployment_type": {"Anchored": {"depth_m": 5.0}}` sets `hardware.transducer_depth_m` of the
+generated configurations. The beacon broadcasts this value as its depth, so correct it if the
+transducer hangs at another depth. Receivers compute wrong positions if it is wrong. For the
+other deployment types it is 0 and has to be set by hand in each configuration file.
+
 ### Configuration Template Format
 
 ```json
 {
   "transmission_interval_ms": 5000,
-  "message_version": "V3",
+  "message_version": "V4",
   "gps_config": {
     "acquisition_timeout_s": 60,
     "update_interval_s": 30,

@@ -1,52 +1,30 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, BenchmarkId};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
-use beacon::{BeaconController, BeaconConfig, MessageVersion};
+use beacon::OperationalState;
+use common::create_running_beacon;
 use shared_positioning::{
-    GpsConfig, PowerConfig, CommunicationConfig, MockGpsManager, MockPowerManager,
-    MockCommunicationManager, MockTransceiverInterface, MessageBuilder, GeodeticPosition,
-    GpsPosition, TransceiverInterface, GpsManager, TransmissionManager, TransmissionConfig,
-    TransmissionPriority, TransmissionMessageVersion
+    CommTransmissionStats, GeodeticPosition, MessageBuilder, MockPowerManager, MockTransceiver, TransceiverConfig,
+    TransceiverInterface, TransmissionConfig, TransmissionManager, TransmissionMessageVersion, TransmissionPriority,
 };
 
-fn create_test_beacon() -> BeaconController<MockGpsManager, MockPowerManager, MockCommunicationManager, MockTransceiverInterface> {
-    let config = BeaconConfig {
-        beacon_id: Uuid::new_v4(),
-        transmission_interval_ms: 5000,
-        message_version: MessageVersion::V3,
-        gps_config: GpsConfig::default(),
-        power_config: PowerConfig::default(),
-        communication_config: CommunicationConfig::default(),
-        emergency_config: beacon::EmergencyConfig::default(),
-    };
-    
-    let mut gps_manager = MockGpsManager::with_test_positions(config.gps_config.clone()).unwrap();
-    gps_manager.set_acquisition_delay(Duration::from_millis(10)); // Fast acquisition for benchmarks
-    
-    let power_manager = MockPowerManager::new();
-    let comm_manager = MockCommunicationManager::new();
-    let transceiver = MockTransceiverInterface::new();
-    
-    BeaconController::new(config, gps_manager, power_manager, comm_manager, transceiver).unwrap()
-}
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+const POSITION: GeodeticPosition = GeodeticPosition { latitude: 37.7749, longitude: -122.4194, depth: 10.0 };
 
 fn benchmark_message_building(c: &mut Criterion) {
     let mut group = c.benchmark_group("message_building");
     
     let beacon_id = Uuid::new_v4();
-    let position = GeodeticPosition {
-        latitude: 37.7749,
-        longitude: -122.4194,
-        altitude: 10.0,
-    };
     let message_builder = MessageBuilder::new();
     
     group.bench_function("build_v1_message", |b| {
         b.iter(|| {
-            black_box(message_builder.build_v1_message(
+            black_box(message_builder.build_v1_message_with_uuid(
                 beacon_id,
-                position.clone(),
+                POSITION,
                 85,
                 123
             ).unwrap());
@@ -55,9 +33,9 @@ fn benchmark_message_building(c: &mut Criterion) {
     
     group.bench_function("build_v2_message", |b| {
         b.iter(|| {
-            black_box(message_builder.build_v2_message(
+            black_box(message_builder.build_v2_message_with_uuid(
                 beacon_id,
-                position.clone(),
+                POSITION,
                 87,
                 124
             ).unwrap());
@@ -68,9 +46,21 @@ fn benchmark_message_building(c: &mut Criterion) {
         b.iter(|| {
             black_box(message_builder.build_v3_message(
                 beacon_id,
-                position.clone(),
+                POSITION,
                 89,
                 125
+            ).unwrap());
+        });
+    });
+    
+    group.bench_function("build_v4_message", |b| {
+        b.iter(|| {
+            black_box(message_builder.build_v4_message(
+                beacon_id,
+                POSITION,
+                91,
+                126,
+                1_700_000_000_000_000
             ).unwrap());
         });
     });
@@ -82,34 +72,28 @@ fn benchmark_transmission_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("transmission_operations");
     
     group.bench_function("single_transmission", |b| {
-        let mut beacon = create_test_beacon();
-        beacon.gps_manager.start_acquisition().unwrap();
-        beacon.gps_manager.update().unwrap(); // Acquire GPS lock
+        let mut beacon = create_running_beacon();
         
         b.iter(|| {
-            black_box(beacon.handle_transmission().unwrap());
+            beacon.handle_transmission().unwrap();
         });
     });
     
     group.bench_function("transmission_with_power_check", |b| {
-        let mut beacon = create_test_beacon();
-        beacon.gps_manager.start_acquisition().unwrap();
-        beacon.gps_manager.update().unwrap();
+        let mut beacon = create_running_beacon();
         
         b.iter(|| {
             let _power_status = black_box(beacon.check_power_status());
-            black_box(beacon.handle_transmission().unwrap());
+            beacon.handle_transmission().unwrap();
         });
     });
     
     group.bench_function("transmission_sequence_increment", |b| {
-        let mut beacon = create_test_beacon();
-        beacon.gps_manager.start_acquisition().unwrap();
-        beacon.gps_manager.update().unwrap();
+        let mut beacon = create_running_beacon();
         
         b.iter(|| {
             let old_sequence = beacon.transmission_sequence;
-            black_box(beacon.handle_transmission().unwrap());
+            beacon.handle_transmission().unwrap();
             assert!(beacon.transmission_sequence > old_sequence);
         });
     });
@@ -127,17 +111,14 @@ fn benchmark_transmission_reliability(c: &mut Criterion) {
             BenchmarkId::new("transmission_with_failures", (failure_rate * 100.0) as u32),
             &failure_rate,
             |b, &failure_rate| {
-                let mut beacon = create_test_beacon();
-                beacon.gps_manager.start_acquisition().unwrap();
-                beacon.gps_manager.update().unwrap();
+                let mut beacon = create_running_beacon();
                 
                 // Set failure rate (1.0 - success_rate)
-                beacon.transceiver.set_failure_rate(failure_rate);
+                beacon.transceiver.enable_error_simulation(failure_rate);
                 
                 b.iter(|| {
                     // Attempt transmission, may fail based on failure rate
-                    let result = beacon.handle_transmission();
-                    black_box(result);
+                    let _ = black_box(beacon.handle_transmission());
                 });
             },
         );
@@ -156,13 +137,11 @@ fn benchmark_transmission_power_levels(c: &mut Criterion) {
             BenchmarkId::new("transmission_power", power_level),
             &power_level,
             |b, &power_level| {
-                let mut beacon = create_test_beacon();
-                beacon.gps_manager.start_acquisition().unwrap();
-                beacon.gps_manager.update().unwrap();
+                let mut beacon = create_running_beacon();
                 
                 b.iter(|| {
                     beacon.transceiver.set_transmission_power(power_level).unwrap();
-                    black_box(beacon.handle_transmission().unwrap());
+                    beacon.handle_transmission().unwrap();
                     black_box(beacon.transceiver.get_transmission_status());
                 });
             },
@@ -176,53 +155,66 @@ fn benchmark_message_validation(c: &mut Criterion) {
     let mut group = c.benchmark_group("message_validation");
     
     let beacon_id = Uuid::new_v4();
-    let position = GeodeticPosition {
-        latitude: 37.7749,
-        longitude: -122.4194,
-        altitude: 10.0,
-    };
     let message_builder = MessageBuilder::new();
     
     // Pre-build messages for validation benchmarks
-    let v1_message = message_builder.build_v1_message(beacon_id, position.clone(), 85, 123).unwrap();
-    let v2_message = message_builder.build_v2_message(beacon_id, position.clone(), 87, 124).unwrap();
-    let v3_message = message_builder.build_v3_message(beacon_id, position, 89, 125).unwrap();
+    let v1_message = message_builder.build_v1_message_with_uuid(beacon_id, POSITION, 85, 123).unwrap();
+    let v2_message = message_builder.build_v2_message_with_uuid(beacon_id, POSITION, 87, 124).unwrap();
+    let v3_message = message_builder.build_v3_message(beacon_id, POSITION, 89, 125).unwrap();
+    let v4_message = message_builder.build_v4_message(beacon_id, POSITION, 91, 126, 1_700_000_000_000_000).unwrap();
     
     group.bench_function("validate_v1_message", |b| {
         b.iter(|| {
-            black_box(message_builder.validate_message(&v1_message).unwrap());
+            message_builder.validate_message_data(&v1_message).unwrap();
         });
     });
     
     group.bench_function("validate_v2_message", |b| {
         b.iter(|| {
-            black_box(message_builder.validate_message(&v2_message).unwrap());
+            message_builder.validate_message_data(&v2_message).unwrap();
         });
     });
     
     group.bench_function("validate_v3_message", |b| {
         b.iter(|| {
-            black_box(message_builder.validate_message(&v3_message).unwrap());
+            message_builder.validate_message_data(&v3_message).unwrap();
+        });
+    });
+    
+    group.bench_function("validate_v4_message", |b| {
+        b.iter(|| {
+            message_builder.validate_message_data(&v4_message).unwrap();
         });
     });
     
     group.finish();
 }
 
+fn empty_stats() -> CommTransmissionStats {
+    CommTransmissionStats {
+        messages_sent: 0,
+        transmission_failures: 0,
+        last_transmission_time: None,
+        average_transmission_interval_ms: 5000,
+        signal_quality_history: vec![],
+        power_level_history: vec![],
+    }
+}
+
 fn benchmark_transmission_statistics(c: &mut Criterion) {
     let mut group = c.benchmark_group("transmission_statistics");
     
     group.bench_function("update_transmission_stats", |b| {
-        let mut beacon = create_test_beacon();
+        let mut stats = empty_stats();
         b.iter(|| {
-            beacon.transmission_statistics.messages_sent += 1;
-            beacon.transmission_statistics.last_transmission_time = Some(SystemTime::now());
-            black_box(&beacon.transmission_statistics);
+            stats.messages_sent += 1;
+            stats.last_transmission_time = Some(SystemTime::now());
+            black_box(&stats);
         });
     });
     
     group.bench_function("get_transmission_stats", |b| {
-        let beacon = create_test_beacon();
+        let beacon = create_running_beacon();
         b.iter(|| {
             black_box(beacon.get_transmission_stats());
         });
@@ -235,26 +227,22 @@ fn benchmark_emergency_transmissions(c: &mut Criterion) {
     let mut group = c.benchmark_group("emergency_transmissions");
     
     group.bench_function("emergency_message_transmission", |b| {
-        let mut beacon = create_test_beacon();
-        beacon.gps_manager.start_acquisition().unwrap();
-        beacon.gps_manager.update().unwrap();
-        beacon.operational_state = beacon::OperationalState::Emergency;
+        let mut beacon = create_running_beacon();
+        beacon.operational_state = OperationalState::Emergency;
         
         b.iter(|| {
-            black_box(beacon.send_emergency_messages().unwrap());
+            beacon.send_emergency_messages().unwrap();
         });
     });
     
     group.bench_function("emergency_transmission_burst", |b| {
-        let mut beacon = create_test_beacon();
-        beacon.gps_manager.start_acquisition().unwrap();
-        beacon.gps_manager.update().unwrap();
-        beacon.operational_state = beacon::OperationalState::Emergency;
+        let mut beacon = create_running_beacon();
+        beacon.operational_state = OperationalState::Emergency;
         
         b.iter(|| {
             // Send multiple emergency messages in burst
-            for _ in 0..beacon.config.emergency_config.emergency_message_count {
-                black_box(beacon.handle_transmission().unwrap());
+            for _ in 0..10 {
+                beacon.handle_transmission().unwrap();
             }
         });
     });
@@ -272,17 +260,11 @@ fn benchmark_transmission_intervals(c: &mut Criterion) {
             BenchmarkId::new("transmission_interval", interval),
             &interval,
             |b, &interval| {
-                let mut config = BeaconConfig::default();
-                config.transmission_interval_ms = interval;
-                
-                let gps_manager = MockGpsManager::with_test_positions(config.gps_config.clone()).unwrap();
-                let power_manager = MockPowerManager::new();
-                let comm_manager = MockCommunicationManager::new();
-                let transceiver = MockTransceiverInterface::new();
-                
-                let mut beacon = BeaconController::new(config, gps_manager, power_manager, comm_manager, transceiver).unwrap();
-                beacon.gps_manager.start_acquisition().unwrap();
-                beacon.gps_manager.update().unwrap();
+                let mut config = common::test_config();
+                config.transmission.interval_ms = interval;
+                let mut beacon = common::create_beacon(config);
+                beacon.start().unwrap();
+                beacon.update_gps().unwrap();
                 
                 b.iter(|| {
                     // Simulate checking if transmission interval has elapsed
@@ -295,7 +277,7 @@ fn benchmark_transmission_intervals(c: &mut Criterion) {
                     };
                     
                     if should_transmit {
-                        black_box(beacon.handle_transmission().unwrap());
+                        beacon.handle_transmission().unwrap();
                     }
                 });
             },
@@ -309,16 +291,16 @@ fn benchmark_signal_quality_tracking(c: &mut Criterion) {
     let mut group = c.benchmark_group("signal_quality_tracking");
     
     group.bench_function("update_signal_quality", |b| {
-        let mut beacon = create_test_beacon();
+        let mut stats = empty_stats();
         let mut signal_quality = 85u8;
         
         b.iter(|| {
             signal_quality = (signal_quality + 1) % 100;
-            beacon.transmission_statistics.signal_quality_history.push(signal_quality);
+            stats.signal_quality_history.push(signal_quality);
             
             // Keep history bounded
-            if beacon.transmission_statistics.signal_quality_history.len() > 100 {
-                beacon.transmission_statistics.signal_quality_history.remove(0);
+            if stats.signal_quality_history.len() > 100 {
+                stats.signal_quality_history.remove(0);
             }
             
             black_box(signal_quality);
@@ -326,17 +308,17 @@ fn benchmark_signal_quality_tracking(c: &mut Criterion) {
     });
     
     group.bench_function("calculate_average_signal_quality", |b| {
-        let mut beacon = create_test_beacon();
+        let mut stats = empty_stats();
         
         // Fill with sample data
         for i in 0..100 {
-            beacon.transmission_statistics.signal_quality_history.push((i % 100) as u8);
+            stats.signal_quality_history.push((i % 100) as u8);
         }
         
         b.iter(|| {
-            let average = if !beacon.transmission_statistics.signal_quality_history.is_empty() {
-                let sum: u32 = beacon.transmission_statistics.signal_quality_history.iter().map(|&x| x as u32).sum();
-                sum / beacon.transmission_statistics.signal_quality_history.len() as u32
+            let average = if !stats.signal_quality_history.is_empty() {
+                let sum: u32 = stats.signal_quality_history.iter().map(|&x| x as u32).sum();
+                sum / stats.signal_quality_history.len() as u32
             } else {
                 0
             };
@@ -350,32 +332,34 @@ fn benchmark_signal_quality_tracking(c: &mut Criterion) {
 fn benchmark_transmission_manager_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("transmission_manager");
     
-    group.bench_function("create_transmission_manager", |b| {
-        let config = TransmissionConfig::default();
-        b.iter(|| {
-            black_box(TransmissionManager::new(config.clone()));
-        });
-    });
+    let create_manager = || {
+        let mut transceiver = MockTransceiver::new(1);
+        transceiver.configure(TransceiverConfig::default()).unwrap();
+        TransmissionManager::new(TransmissionConfig::default(), transceiver, MockPowerManager::new()).unwrap()
+    };
+    
+    group.bench_function("create_transmission_manager", |b| b.iter(create_manager));
     
     group.bench_function("schedule_transmission", |b| {
-        let config = TransmissionConfig::default();
-        let mut manager = TransmissionManager::new(config);
         let beacon_id = Uuid::new_v4();
-        let position = GeodeticPosition {
-            latitude: 37.7749,
-            longitude: -122.4194,
-            altitude: 10.0,
-        };
-        
-        b.iter(|| {
-            black_box(manager.schedule_transmission(
-                beacon_id,
-                position.clone(),
-                85,
-                TransmissionPriority::Normal,
-                TransmissionMessageVersion::V3
-            ).unwrap());
-        });
+        b.iter_batched_ref(
+            || {
+                let mut manager = create_manager();
+                manager.start().unwrap();
+                manager
+            },
+            |manager| {
+                manager.schedule_transmission(
+                    beacon_id,
+                    POSITION,
+                    85,
+                    TransmissionMessageVersion::V4,
+                    TransmissionPriority::Normal,
+                    None,
+                ).unwrap()
+            },
+            BatchSize::SmallInput,
+        );
     });
     
     group.finish();
@@ -386,17 +370,11 @@ fn benchmark_concurrent_transmissions(c: &mut Criterion) {
     
     group.bench_function("multiple_beacon_simulation", |b| {
         // Simulate multiple beacons transmitting
-        let mut beacons = Vec::new();
-        for _ in 0..5 {
-            let mut beacon = create_test_beacon();
-            beacon.gps_manager.start_acquisition().unwrap();
-            beacon.gps_manager.update().unwrap();
-            beacons.push(beacon);
-        }
+        let mut beacons: Vec<_> = (0..5).map(|_| create_running_beacon()).collect();
         
         b.iter(|| {
             for beacon in &mut beacons {
-                black_box(beacon.handle_transmission().unwrap());
+                beacon.handle_transmission().unwrap();
             }
         });
     });
@@ -408,10 +386,8 @@ fn benchmark_transmission_error_handling(c: &mut Criterion) {
     let mut group = c.benchmark_group("transmission_error_handling");
     
     group.bench_function("handle_transmission_failure", |b| {
-        let mut beacon = create_test_beacon();
-        beacon.gps_manager.start_acquisition().unwrap();
-        beacon.gps_manager.update().unwrap();
-        beacon.transceiver.set_simulate_failures(true);
+        let mut beacon = create_running_beacon();
+        beacon.transceiver.set_should_fail_transmission(true);
         
         b.iter(|| {
             let result = beacon.handle_transmission();
@@ -419,8 +395,6 @@ fn benchmark_transmission_error_handling(c: &mut Criterion) {
             match result {
                 Ok(_) => {},
                 Err(e) => {
-                    // Log error and update statistics
-                    beacon.transmission_statistics.transmission_failures += 1;
                     black_box(e);
                 }
             }
@@ -428,10 +402,8 @@ fn benchmark_transmission_error_handling(c: &mut Criterion) {
     });
     
     group.bench_function("transmission_retry_logic", |b| {
-        let mut beacon = create_test_beacon();
-        beacon.gps_manager.start_acquisition().unwrap();
-        beacon.gps_manager.update().unwrap();
-        beacon.transceiver.set_failure_rate(0.7); // 70% failure rate
+        let mut beacon = create_running_beacon();
+        beacon.transceiver.enable_error_simulation(0.7); // 70% failure rate
         
         b.iter(|| {
             let mut attempts = 0;
@@ -458,7 +430,10 @@ fn benchmark_transmission_error_handling(c: &mut Criterion) {
 }
 
 criterion_group!(
-    transmission_benches,
+    name = transmission_benches;
+    // The simulated transceiver takes 20 ms per message
+    config = Criterion::default().sample_size(10).measurement_time(Duration::from_secs(2));
+    targets =
     benchmark_message_building,
     benchmark_transmission_operations,
     benchmark_transmission_reliability,

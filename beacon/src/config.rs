@@ -127,6 +127,10 @@ pub fn validate_config(config: &BeaconConfig) -> Result<()> {
     // Validate emergency configuration
     validate_emergency_config(&config.emergency)?;
     
+    // Includes the transducer depth, which is broadcast as the depth of the beacon
+    config.hardware.validate()
+        .map_err(|e| anyhow::anyhow!("Hardware configuration: {}", e))?;
+    
     Ok(())
 }
 
@@ -277,58 +281,38 @@ fn validate_emergency_config(config: &shared_positioning::EmergencyConfig) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
     use uuid::Uuid;
     
     #[tokio::test]
-    async fn test_config_save_load_toml() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let config_path = temp_file.path().with_extension("toml");
-        
-        let config_manager = ConfigManager::new(config_path);
-        
-        let original_config = BeaconConfig {
-            beacon_id: Uuid::new_v4(),
-            transmission_interval_ms: 5000,
-            message_version: crate::beacon_controller::MessageVersion::V3,
-            gps_config: shared_positioning::GpsConfig::default(),
-            power_config: shared_positioning::PowerConfig::default(),
-            communication_config: shared_positioning::CommunicationConfig::default(),
-            emergency_config: crate::beacon_controller::EmergencyConfig::default(),
-        };
-        
-        // Save configuration
-        config_manager.save_config(&original_config).await.unwrap();
-        
-        // Load configuration
-        let loaded_config = config_manager.load_config().await.unwrap();
-        
-        assert_eq!(original_config.beacon_id, loaded_config.beacon_id);
-        assert_eq!(original_config.transmission_interval_ms, loaded_config.transmission_interval_ms);
+    async fn test_config_save_load() {
+        let dir = tempfile::tempdir().unwrap();
+        for extension in ["toml", "yaml", "json"] {
+            let config_manager = ConfigManager::new(dir.path().join("beacon").with_extension(extension));
+            let mut original_config = BeaconConfig::new(Uuid::new_v4());
+            original_config.hardware.transducer_depth_m = 2.5;
+            
+            config_manager.save_config(&original_config).await.unwrap();
+            let loaded_config = config_manager.load_config().await.unwrap();
+            
+            assert_eq!(original_config.beacon_id, loaded_config.beacon_id);
+            assert_eq!(original_config.transmission.interval_ms, loaded_config.transmission.interval_ms);
+            assert_eq!(loaded_config.hardware.transducer_depth_m, 2.5);
+        }
     }
     
     #[test]
     fn test_config_validation() {
-        let mut config = BeaconConfig {
-            beacon_id: Uuid::new_v4(),
-            transmission_interval_ms: 5000,
-            message_version: crate::beacon_controller::MessageVersion::V3,
-            gps_config: shared_positioning::GpsConfig::default(),
-            power_config: shared_positioning::PowerConfig::default(),
-            communication_config: shared_positioning::CommunicationConfig::default(),
-            emergency_config: crate::beacon_controller::EmergencyConfig::default(),
+        let valid_config = BeaconConfig::new(Uuid::new_v4());
+        assert!(validate_config(&valid_config).is_ok());
+        
+        let error = |change: fn(&mut BeaconConfig)| {
+            let mut config = valid_config.clone();
+            change(&mut config);
+            validate_config(&config).unwrap_err().to_string()
         };
-        
-        // Valid configuration should pass
-        assert!(validate_config(&config).is_ok());
-        
-        // Invalid transmission interval should fail
-        config.transmission_interval_ms = 500;
-        assert!(validate_config(&config).is_err());
-        
-        // Nil beacon ID should fail
-        config.transmission_interval_ms = 5000;
-        config.beacon_id = Uuid::nil();
-        assert!(validate_config(&config).is_err());
+        assert!(error(|c| c.transmission.interval_ms = 500).contains("Transmission interval too short"));
+        assert!(error(|c| c.beacon_id = Uuid::nil()).contains("Beacon ID cannot be nil"));
+        assert!(error(|c| c.hardware.transducer_depth_m = -1.0).contains("Transducer depth"));
+        assert!(error(|c| c.hardware.transducer_depth_m = 200.0).contains("Transducer depth"));
     }
 }

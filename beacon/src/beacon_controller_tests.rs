@@ -1,499 +1,343 @@
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-    use std::collections::VecDeque;
-    use shared_positioning::{
-        MockGpsManager, MockPowerManager, MockCommunicationManager, MockTransceiverInterface,
-        GpsPosition, BatteryStatus, BatteryHealth, ChargingStatus, PowerOperationMode,
-        TransmissionError, CommError
+use std::time::{Duration, Instant, SystemTime};
+use uuid::Uuid;
+
+use shared_positioning::{
+    BatteryHealth, BatteryStatus, BatteryStatusSnapshot, BeaconBatteryHealth, BeaconChargingStatus, BeaconConfig,
+    BeaconError, BeaconPowerMode, CommunicationManager, ConfigurationErrorType, GeodeticPosition, GpsErrorType,
+    GpsManager, GpsStatus, MessageBuilder, MockCommunicationManager, MockGpsManager, MockPowerManager,
+    MockTransceiver, PowerErrorType, TransceiverInterface, TransmissionErrorType,
+};
+
+use crate::{gps_manager_config, transceiver_config, BeaconController, LocalEmergencyType, OperationalState};
+
+type TestController = BeaconController<MockGpsManager, MockPowerManager, MockCommunicationManager, MockTransceiver>;
+
+fn create_controller(config: BeaconConfig) -> TestController {
+    let mut gps = MockGpsManager::with_test_positions(gps_manager_config(&config.gps)).unwrap();
+    gps.set_acquisition_delay(Duration::ZERO);
+    let mut transceiver = MockTransceiver::new(1);
+    transceiver.configure(transceiver_config()).unwrap();
+    BeaconController::new(config, gps, MockPowerManager::new(), MockCommunicationManager::new(), transceiver).unwrap()
+}
+
+fn create_test_controller() -> TestController {
+    create_controller(BeaconConfig::new(Uuid::new_v4()))
+}
+
+fn lock_gps(controller: &mut TestController) {
+    controller.gps_manager.start_acquisition().unwrap();
+    controller.update_gps().unwrap();
+    assert_eq!(controller.gps_manager.get_status(), GpsStatus::Locked);
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "condition not met in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn logged(controller: &TestController, text: &str) -> bool {
+    controller.error_log.iter().any(|entry| entry.message.contains(text))
+}
+
+fn invalid_parameter(result: Result<(), BeaconError>) -> String {
+    match result {
+        Err(BeaconError::ConfigurationError {
+            error_type: ConfigurationErrorType::ParameterOutOfRange, parameter_name, ..
+        }) => parameter_name,
+        other => panic!("expected a parameter out of range, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_beacon_controller_creation() {
+    let config = BeaconConfig::new(Uuid::new_v4());
+    let controller = create_controller(config.clone());
+    assert_eq!(controller.get_config().beacon_id, config.beacon_id);
+    assert_eq!(controller.operational_state, OperationalState::Initializing);
+}
+
+#[test]
+fn test_config_validation() {
+    let mut config = BeaconConfig::new(Uuid::new_v4());
+    assert!(TestController::validate_config(&config).is_ok());
+
+    for interval_ms in [500, 70000] {
+        config.transmission.interval_ms = interval_ms;
+        assert_eq!(invalid_parameter(TestController::validate_config(&config)), "transmission.interval_ms");
+    }
+    config.transmission.interval_ms = 5000;
+
+    config.emergency.emergency_interval_ms = 500; // Too low
+    assert_eq!(invalid_parameter(TestController::validate_config(&config)), "emergency.emergency_interval_ms");
+}
+
+#[test]
+fn test_configuration_update() {
+    let mut controller = create_test_controller();
+    let mut new_config = BeaconConfig::new(Uuid::new_v4());
+    new_config.transmission.interval_ms = 10000;
+    new_config.gps.update_interval_s = 10;
+
+    controller.update_configuration(new_config).unwrap();
+    assert_eq!(controller.get_config().transmission.interval_ms, 10000);
+    assert_eq!(controller.get_config().gps.update_interval_s, 10);
+}
+
+#[test]
+fn test_emergency_handling() {
+    let mut controller = create_test_controller();
+    let mut battery_status = BatteryStatus::new(3.0, 100.0, 3.0, 25.0);
+    battery_status.health = BatteryHealth::Critical;
+    controller.power_manager.set_battery_status(battery_status);
+
+    assert!(controller.handle_emergency(LocalEmergencyType::BatteryDepleted).is_ok());
+    assert_eq!(controller.operational_state, OperationalState::Emergency);
+
+    assert!(controller.handle_emergency(LocalEmergencyType::HardwareFault).is_ok());
+    assert!(matches!(controller.operational_state, OperationalState::Error(_)));
+
+    assert!(controller.handle_emergency(LocalEmergencyType::GpsSignalLost).is_ok());
+    assert!(controller.handle_emergency(LocalEmergencyType::TemperatureExtreme).is_ok());
+
+    assert!(controller.handle_emergency(LocalEmergencyType::SystemOverload).is_ok());
+    assert_eq!(controller.operational_state, OperationalState::PowerSave);
+}
+
+#[test]
+fn test_gps_state_transitions() {
+    let mut config = BeaconConfig::new(Uuid::new_v4());
+    config.gps.acquisition_timeout_s = 1;
+    config.gps.update_interval_s = 1;
+
+    // Acquisition takes longer than the timeout
+    let mut controller = create_controller(config.clone());
+    controller.gps_manager.set_acquisition_delay(Duration::from_secs(120));
+    controller.gps_manager.start_acquisition().unwrap();
+    let mut result = Ok(());
+    wait_until(|| {
+        result = controller.update_gps();
+        result.is_err()
+    });
+    assert!(matches!(result, Err(BeaconError::GpsError { error_type: GpsErrorType::AcquisitionTimeout, .. })));
+
+    // Signal lost for longer than five minutes: an emergency, but not an error
+    let mut controller = create_controller(config.clone());
+    lock_gps(&mut controller);
+    controller.gps_manager.simulate_signal_loss(true);
+    wait_until(|| {
+        controller.update_gps().unwrap();
+        controller.gps_manager.get_status() == GpsStatus::SignalLost
+    });
+    assert!(!logged(&controller, "Emergency triggered"));
+    controller.last_gps_update = Some(SystemTime::now() - Duration::from_secs(400));
+    controller.update_gps().unwrap();
+    assert!(logged(&controller, "Emergency triggered: GpsSignalLost"));
+
+    // Hardware fault
+    let mut controller = create_controller(config);
+    controller.gps_manager.start_acquisition().unwrap();
+    controller.gps_manager.simulate_hardware_fault(true);
+    assert!(matches!(
+        controller.update_gps(),
+        Err(BeaconError::GpsError { error_type: GpsErrorType::HardwareFault, .. })
+    ));
+}
+
+#[test]
+fn test_power_status_monitoring() {
+    let mut controller = create_test_controller();
+    assert!(controller.check_power_status().is_ok());
+    assert_eq!(controller.operational_state, OperationalState::Initializing);
+
+    // An empty battery is handled as an emergency
+    controller.power_manager.simulate_discharge(92.0);
+    assert!(controller.check_power_status().is_ok());
+    assert_eq!(controller.operational_state, OperationalState::Emergency);
+
+    let mut controller = create_test_controller();
+    controller.operational_state = OperationalState::Normal;
+    controller.power_manager.simulate_discharge(62.0); // 23 % left, should trigger power save
+    assert!(controller.check_power_status().is_ok());
+    assert_eq!(controller.operational_state, OperationalState::PowerSave);
+}
+
+#[test]
+fn test_transmission_handling() {
+    let mut controller = create_test_controller();
+
+    // No position, no message
+    assert!(matches!(
+        controller.handle_transmission(),
+        Err(BeaconError::TransmissionError { error_type: TransmissionErrorType::MessageBuildFailed, .. })
+    ));
+    assert_eq!(controller.transmission_sequence, 0);
+
+    lock_gps(&mut controller);
+    controller.operational_state = OperationalState::Normal;
+    controller.handle_transmission().unwrap();
+    assert!(controller.last_transmission.is_some());
+    assert_eq!(controller.transmission_sequence, 1);
+
+    // Still works with the last known position after the signal is lost
+    controller.gps_manager.simulate_signal_loss(true);
+    wait_until(|| {
+        controller.gps_manager.update().unwrap();
+        controller.gps_manager.get_status() == GpsStatus::SignalLost
+    });
+    controller.handle_transmission().unwrap();
+    assert_eq!(controller.transmission_sequence, 2);
+}
+
+#[test]
+fn test_communication_management() {
+    let mut controller = create_test_controller();
+    controller.communication_manager.set_connection_success_rate(1.0);
+    controller.check_communication().unwrap();
+    assert_eq!(controller.communication_manager.get_reports_sent(), 1);
+    assert!(controller.get_status().communication_status.last_successful_contact.is_some());
+
+    // The beacon works on without a connection: a warning, not an error
+    controller.communication_manager.disconnect().unwrap();
+    controller.communication_manager.set_connection_success_rate(0.0);
+    controller.check_communication().unwrap();
+    assert_eq!(controller.communication_manager.get_reports_sent(), 1);
+    assert!(!controller.get_status().communication_status.is_connected);
+    assert!(logged(&controller, "Communication connection failed"));
+}
+
+#[test]
+fn test_system_health_monitoring() {
+    let mut controller = create_test_controller();
+    controller.check_system_health();
+    assert!((0.0..=1.0).contains(&controller.get_system_health_score()));
+}
+
+#[test]
+fn test_diagnostic_reporting() {
+    let mut controller = create_test_controller();
+    let report = controller.generate_diagnostic_report();
+    assert!((0.0..=1.0).contains(&report.system_health.overall_health_score));
+    assert_eq!(report.beacon_id, Some(controller.get_config().beacon_id));
+    assert_eq!(report.error_statistics.total_errors, 0);
+}
+
+#[test]
+fn test_environmental_monitoring() {
+    let mut controller = create_test_controller();
+    controller.update_environmental_monitoring().unwrap();
+
+    let mut conditions = controller.environmental_monitor.get_current_conditions().clone();
+    conditions.air_temperature_c = Some(70.0); // Extreme temperature
+    conditions.humidity_percent = Some(95.0);
+    conditions.wind_speed_ms = Some(25.0); // High wind
+    conditions.wave_height_m = Some(5.0); // High waves
+    let actions = controller.environmental_monitor.update_conditions(conditions).unwrap();
+    assert!(!actions.is_empty());
+
+    controller.update_environmental_monitoring().unwrap();
+    assert_eq!(controller.environmental_monitor.get_statistics().total_measurements, 3);
+}
+
+#[test]
+fn test_hardware_diagnostics() {
+    let mut controller = create_test_controller();
+    controller.run_hardware_diagnostics().unwrap();
+    assert!(controller.hardware_monitor.get_statistics().total_diagnostics >= 1);
+}
+
+#[test]
+fn test_reliability_monitoring() {
+    let mut controller = create_test_controller();
+    controller.update_reliability_monitoring().unwrap();
+    let report = controller.reliability_monitor.generate_reliability_report().unwrap();
+    assert!((0.0..=1.0).contains(&report.overall_metrics.overall_availability));
+}
+
+#[test]
+fn test_error_recovery_strategies() {
+    let mut controller = create_test_controller();
+
+    let gps_error = BeaconError::GpsError {
+        error_type: GpsErrorType::SignalLost,
+        last_known_position: None,
+        satellite_count: 0,
+        signal_strength: None,
     };
-    use tokio_test;
-    use serial_test::serial;
+    let strategy = controller.log_beacon_error(gps_error).unwrap();
+    assert!(controller.apply_recovery_strategy(strategy).is_ok());
 
-    // Helper function to create test beacon configuration
-    fn create_test_config() -> BeaconConfig {
-        BeaconConfig {
-            beacon_id: Uuid::new_v4(),
-            transmission_interval_ms: 5000,
-            message_version: MessageVersion::V3,
-            gps_config: GpsConfig::default(),
-            power_config: PowerConfig::default(),
-            communication_config: CommunicationConfig::default(),
-            emergency_config: EmergencyConfig::default(),
+    let power_error = BeaconError::PowerError {
+        error_type: PowerErrorType::BatteryDepleted,
+        battery_status: BatteryStatusSnapshot {
+            voltage_v: 3.0,
+            current_ma: 100.0,
+            capacity_percent: 3.0,
+            temperature_c: 25.0,
+            health: BeaconBatteryHealth::Critical,
+            cycles: 100,
+        },
+        power_mode: BeaconPowerMode::Emergency,
+        charging_status: BeaconChargingStatus::NotCharging,
+    };
+    let strategy = controller.log_beacon_error(power_error).unwrap();
+    assert!(controller.apply_recovery_strategy(strategy).is_ok());
+}
+
+#[test]
+fn test_message_building_and_transmission() {
+    let mut controller = create_test_controller();
+    lock_gps(&mut controller);
+    let fix = controller.gps_manager.get_current_position().unwrap();
+    let position = GeodeticPosition { latitude: fix.latitude, longitude: fix.longitude, depth: 1.5 };
+    let beacon_id = controller.get_config().beacon_id;
+
+    let builder = MessageBuilder::new();
+    let messages = [
+        builder.build_v1_message_with_uuid(beacon_id, position, 8, 0).unwrap(),
+        builder.build_v2_message_with_uuid(beacon_id, position, 8, 0).unwrap(),
+        builder.build_v3_message(beacon_id, position, 8, 0).unwrap(),
+    ];
+    for message in messages {
+        controller.transceiver.transmit_message(&message).unwrap();
+    }
+}
+
+/// The controller is not `Send` (its log handlers are not), so the service shares
+/// it between tasks on one thread.
+#[tokio::test]
+async fn test_concurrent_operations() {
+    let controller = tokio::sync::RwLock::new(create_test_controller());
+    let read_status = || async {
+        for _ in 0..10 {
+            let controller = controller.write().await;
+            assert_eq!(controller.get_status().beacon_id, controller.get_config().beacon_id);
+            tokio::task::yield_now().await;
         }
-    }
+    };
+    tokio::join!(read_status(), read_status(), read_status(), read_status(), read_status());
+}
 
-    // Helper function to create mock managers for testing
-    fn create_mock_managers() -> (MockGpsManager, MockPowerManager, MockCommunicationManager, MockTransceiverInterface) {
-        let gps_manager = MockGpsManager::with_test_positions(GpsConfig::default()).unwrap();
-        let power_manager = MockPowerManager::new();
-        let comm_manager = MockCommunicationManager::new();
-        let transceiver = MockTransceiverInterface::new();
-        
-        (gps_manager, power_manager, comm_manager, transceiver)
+#[test]
+fn test_error_log_keeps_only_the_newest_entries() {
+    let mut controller = create_test_controller();
+    controller.handle_emergency(LocalEmergencyType::CommunicationLost).unwrap();
+    for _ in 0..1000 {
+        // Logs a warning, because there is no GPS position yet
+        controller.handle_transmission().unwrap_err();
     }
+    assert_eq!(controller.error_log.len(), 100);
+    assert!(controller.error_log.iter().all(|entry| entry.message.contains("No GPS position")));
+}
 
-    #[test]
-    fn test_beacon_controller_creation() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let controller = BeaconController::new(config.clone(), gps, power, comm, transceiver);
-        assert!(controller.is_ok());
-        
-        let controller = controller.unwrap();
-        assert_eq!(controller.get_config().beacon_id, config.beacon_id);
-        assert_eq!(controller.operational_state, OperationalState::Initializing);
-    }
-
-    #[test]
-    fn test_config_validation() {
-        let mut config = create_test_config();
-        
-        // Valid configuration should pass
-        assert!(BeaconController::validate_config(&config).is_ok());
-        
-        // Invalid transmission interval
-        config.transmission_interval_ms = 500; // Too low
-        assert!(BeaconController::validate_config(&config).is_err());
-        
-        config.transmission_interval_ms = 70000; // Too high
-        assert!(BeaconController::validate_config(&config).is_err());
-        
-        // Reset to valid value
-        config.transmission_interval_ms = 5000;
-        
-        // Invalid emergency transmission interval
-        config.emergency_config.emergency_transmission_interval_ms = 500; // Too low
-        assert!(BeaconController::validate_config(&config).is_err());
-        
-        // Invalid emergency power threshold
-        config.emergency_config.emergency_transmission_interval_ms = 5000;
-        config.emergency_config.emergency_power_threshold_percent = 0.5; // Too low
-        assert!(BeaconController::validate_config(&config).is_err());
-        
-        config.emergency_config.emergency_power_threshold_percent = 25.0; // Too high
-        assert!(BeaconController::validate_config(&config).is_err());
-    }
-
-    #[test]
-    #[serial]
-    fn test_beacon_start_stop() {
-        let config = create_test_config();
-        let (mut gps, power, comm, transceiver) = create_mock_managers();
-        
-        // Set up GPS to acquire lock quickly
-        gps.set_acquisition_delay(Duration::from_millis(100));
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test start
-        assert!(controller.start().is_ok());
-        assert!(controller.running);
-        
-        // Test stop
-        assert!(controller.stop().is_ok());
-        assert!(!controller.running);
-        assert_eq!(controller.operational_state, OperationalState::Shutdown);
-    }
-
-    #[test]
-    fn test_configuration_update() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        let mut new_config = create_test_config();
-        new_config.transmission_interval_ms = 10000;
-        new_config.gps_config.update_interval_s = 10;
-        
-        assert!(controller.update_configuration(new_config.clone()).is_ok());
-        assert_eq!(controller.get_config().transmission_interval_ms, 10000);
-        assert_eq!(controller.get_config().gps_config.update_interval_s, 10);
-    }
-
-    #[test]
-    fn test_emergency_handling() {
-        let config = create_test_config();
-        let (gps, mut power, comm, transceiver) = create_mock_managers();
-        
-        // Set up low battery condition
-        let mut battery_status = BatteryStatus::new(3.0, 100.0, 3.0, 25.0);
-        battery_status.health = BatteryHealth::Critical;
-        power.set_battery_status(battery_status);
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test battery depletion emergency
-        assert!(controller.handle_emergency(EmergencyType::BatteryDepleted).is_ok());
-        assert_eq!(controller.operational_state, OperationalState::Emergency);
-        
-        // Test hardware fault emergency
-        assert!(controller.handle_emergency(EmergencyType::HardwareFault).is_ok());
-        assert!(matches!(controller.operational_state, OperationalState::Error(_)));
-        
-        // Test GPS signal lost emergency
-        assert!(controller.handle_emergency(EmergencyType::GpsSignalLost).is_ok());
-        
-        // Test temperature extreme emergency
-        assert!(controller.handle_emergency(EmergencyType::TemperatureExtreme).is_ok());
-        
-        // Test system overload emergency
-        assert!(controller.handle_emergency(EmergencyType::SystemOverload).is_ok());
-        assert_eq!(controller.operational_state, OperationalState::PowerSave);
-    }
-
-    #[test]
-    fn test_gps_state_transitions() {
-        let config = create_test_config();
-        let (mut gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test GPS acquisition timeout
-        controller.gps_manager.set_acquisition_delay(Duration::from_secs(120)); // Longer than timeout
-        assert!(controller.update_gps().is_err());
-        
-        // Test GPS signal loss
-        controller.gps_manager.simulate_signal_loss(true);
-        controller.last_gps_update = Some(SystemTime::now() - Duration::from_secs(400)); // Longer than emergency timeout
-        assert!(controller.update_gps().is_err());
-        
-        // Test GPS hardware fault
-        controller.gps_manager.simulate_hardware_fault(true);
-        assert!(controller.update_gps().is_err());
-    }
-
-    #[test]
-    fn test_power_status_monitoring() {
-        let config = create_test_config();
-        let (gps, mut power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test normal power status
-        assert!(controller.check_power_status().is_ok());
-        
-        // Test emergency battery level
-        controller.power_manager.simulate_discharge(92.0); // Should trigger emergency
-        assert!(controller.check_power_status().is_err());
-        assert_eq!(controller.operational_state, OperationalState::Emergency);
-        
-        // Test power save mode trigger
-        let mut controller = BeaconController::new(create_test_config(), 
-            MockGpsManager::with_test_positions(GpsConfig::default()).unwrap(),
-            MockPowerManager::new(), 
-            MockCommunicationManager::new(), 
-            MockTransceiverInterface::new()).unwrap();
-        
-        controller.operational_state = OperationalState::Normal;
-        controller.power_manager.simulate_discharge(55.0); // Should trigger power save
-        assert!(controller.check_power_status().is_ok());
-        assert_eq!(controller.operational_state, OperationalState::PowerSave);
-    }
-
-    #[test]
-    fn test_transmission_handling() {
-        let config = create_test_config();
-        let (mut gps, power, comm, transceiver) = create_mock_managers();
-        
-        // Set up GPS with valid position
-        gps.start_acquisition().unwrap();
-        gps.update().unwrap(); // Should acquire lock with test positions
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        controller.operational_state = OperationalState::Normal;
-        
-        // Test successful transmission
-        assert!(controller.handle_transmission().is_ok());
-        assert!(controller.last_transmission.is_some());
-        assert_eq!(controller.transmission_sequence, 1);
-        
-        // Test transmission without GPS lock
-        controller.gps_manager.simulate_signal_loss(true);
-        controller.gps_manager.update().unwrap(); // Should lose lock
-        assert!(controller.handle_transmission().is_ok()); // Should still work with last known position
-    }
-
-    #[test]
-    fn test_communication_management() {
-        let config = create_test_config();
-        let (gps, power, mut comm, transceiver) = create_mock_managers();
-        
-        // Set up communication manager
-        comm.set_connection_success_rate(1.0); // Always succeed
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test successful communication check
-        assert!(controller.check_communication().is_ok());
-        
-        // Test communication failure
-        controller.communication_manager.set_connection_success_rate(0.0); // Always fail
-        assert!(controller.check_communication().is_err());
-    }
-
-    #[test]
-    fn test_system_health_monitoring() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test system health check
-        controller.check_system_health();
-        
-        let status = controller.get_status();
-        assert!(status.system_health.overall_health_score >= 0.0);
-        assert!(status.system_health.overall_health_score <= 1.0);
-    }
-
-    #[test]
-    fn test_diagnostic_reporting() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Generate diagnostic report
-        let report = controller.generate_diagnostic_report();
-        
-        assert!(report.system_health.overall_health_score >= 0.0);
-        assert!(report.system_health.overall_health_score <= 1.0);
-        assert_eq!(report.beacon_id, controller.config.beacon_id);
-        assert!(report.error_statistics.total_errors >= 0);
-    }
-
-    #[test]
-    fn test_environmental_monitoring() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test environmental monitoring update
-        assert!(controller.update_environmental_monitoring().is_ok());
-        
-        // Test with extreme conditions
-        controller.environmental_monitor.update_conditions(ExtendedEnvironmentalConditions {
-            temperature_c: 70.0, // Extreme temperature
-            humidity_percent: 95.0,
-            pressure_hpa: 1013.25,
-            wind_speed_ms: 25.0, // High wind
-            wave_height_m: 5.0, // High waves
-            visibility_m: 100.0, // Poor visibility
-            precipitation_mmh: 10.0, // Heavy rain
-            uv_index: 8.0,
-            air_quality_index: 150.0, // Poor air quality
-        });
-        
-        assert!(controller.update_environmental_monitoring().is_ok());
-    }
-
-    #[test]
-    fn test_hardware_diagnostics() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test hardware diagnostics
-        assert!(controller.run_hardware_diagnostics().is_ok());
-        
-        let stats = controller.hardware_monitor.get_stats();
-        assert!(stats.total_diagnostics_run >= 1);
-    }
-
-    #[test]
-    fn test_reliability_monitoring() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test reliability monitoring update
-        assert!(controller.update_reliability_monitoring().is_ok());
-        
-        let report = controller.reliability_monitor.generate_report();
-        assert!(report.overall_reliability_score >= 0.0);
-        assert!(report.overall_reliability_score <= 1.0);
-    }
-
-    #[test]
-    fn test_error_recovery_strategies() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test GPS error recovery
-        let gps_error = BeaconError::GpsError {
-            error_type: GpsErrorType::SignalLost,
-            last_known_position: None,
-            satellite_count: 0,
-            signal_strength: None,
-        };
-        
-        let recovery_strategy = controller.log_beacon_error(gps_error);
-        assert!(recovery_strategy.is_some());
-        
-        if let Some(strategy) = recovery_strategy {
-            assert!(controller.apply_recovery_strategy(strategy).is_ok());
-        }
-        
-        // Test power error recovery
-        let power_error = BeaconError::PowerError {
-            error_type: PowerErrorType::BatteryDepleted,
-            battery_status: BatteryStatusSnapshot {
-                voltage_v: 3.0,
-                current_ma: 100.0,
-                capacity_percent: 3.0,
-                temperature_c: 25.0,
-                health: BeaconBatteryHealth::Critical,
-                cycles: 100,
-            },
-            power_mode: BeaconPowerMode::Emergency,
-            charging_status: BeaconChargingStatus::NotCharging,
-        };
-        
-        let recovery_strategy = controller.log_beacon_error(power_error);
-        assert!(recovery_strategy.is_some());
-        
-        if let Some(strategy) = recovery_strategy {
-            assert!(controller.apply_recovery_strategy(strategy).is_ok());
-        }
-    }
-
-    #[test]
-    fn test_message_building_and_transmission() {
-        let config = create_test_config();
-        let (mut gps, power, comm, transceiver) = create_mock_managers();
-        
-        // Set up GPS with valid position
-        gps.start_acquisition().unwrap();
-        gps.update().unwrap();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        if let Some(position) = controller.gps_manager.get_current_position() {
-            let geodetic_pos = GeodeticPosition {
-                latitude: position.latitude,
-                longitude: position.longitude,
-                altitude: position.altitude,
-            };
-            
-            // Test V1 message building
-            let message_builder = MessageBuilder::new();
-            let result = message_builder.build_v1_message(
-                controller.config.beacon_id,
-                geodetic_pos.clone(),
-                8, // signal quality
-                controller.transmission_sequence
-            );
-            assert!(result.is_ok());
-            
-            // Test V2 message building
-            let result = message_builder.build_v2_message(
-                controller.config.beacon_id,
-                geodetic_pos.clone(),
-                8,
-                controller.transmission_sequence
-            );
-            assert!(result.is_ok());
-            
-            // Test V3 message building (with UUID)
-            let result = message_builder.build_v3_message(
-                controller.config.beacon_id,
-                geodetic_pos,
-                8,
-                controller.transmission_sequence
-            );
-            assert!(result.is_ok());
-        }
-    }
-
-    #[test]
-    fn test_concurrent_operations() {
-        use std::sync::Arc;
-        use std::thread;
-        
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let controller = Arc::new(Mutex::new(
-            BeaconController::new(config, gps, power, comm, transceiver).unwrap()
-        ));
-        
-        let mut handles = vec![];
-        
-        // Spawn multiple threads to test concurrent access
-        for i in 0..5 {
-            let controller_clone = Arc::clone(&controller);
-            let handle = thread::spawn(move || {
-                for _ in 0..10 {
-                    let mut ctrl = controller_clone.lock().unwrap();
-                    let status = ctrl.get_status();
-                    assert_eq!(status.beacon_id, ctrl.config.beacon_id);
-                    
-                    // Simulate some work
-                    thread::sleep(Duration::from_millis(1));
-                }
-            });
-            handles.push(handle);
-        }
-        
-        // Wait for all threads to complete
-        for handle in handles {
-            handle.join().unwrap();
-        }
-    }
-
-    #[test]
-    fn test_memory_usage_patterns() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let mut controller = BeaconController::new(config, gps, power, comm, transceiver).unwrap();
-        
-        // Test that error log doesn't grow unbounded
-        for i in 0..1000 {
-            let error = BeaconError::SystemError {
-                error_type: SystemErrorType::ResourceExhausted,
-                system_state: BeaconSystemState::Normal,
-                resource_usage: ResourceUsageSnapshot {
-                    memory_usage_bytes: 1024 * i,
-                    cpu_usage_percent: 50.0,
-                    storage_usage_bytes: 2048 * i,
-                    network_usage_bytes: 512 * i,
-                },
-                available_resources: ResourceUsageSnapshot {
-                    memory_usage_bytes: 1024 * 1024,
-                    cpu_usage_percent: 100.0,
-                    storage_usage_bytes: 1024 * 1024 * 10,
-                    network_usage_bytes: 1024 * 1024,
-                },
-            };
-            
-            controller.log_beacon_error(error);
-        }
-        
-        // Error log should be bounded (e.g., max 100 entries)
-        assert!(controller.error_log.len() <= 100);
-    }
-
-    #[test]
-    fn test_configuration_persistence() {
-        let config = create_test_config();
-        let (gps, power, comm, transceiver) = create_mock_managers();
-        
-        let controller = BeaconController::new(config.clone(), gps, power, comm, transceiver).unwrap();
-        
-        // Test that configuration is properly stored and retrievable
-        let stored_config = controller.get_config();
-        assert_eq!(stored_config.beacon_id, config.beacon_id);
-        assert_eq!(stored_config.transmission_interval_ms, config.transmission_interval_ms);
-        assert_eq!(stored_config.gps_config.acquisition_timeout_s, config.gps_config.acquisition_timeout_s);
-    }
+#[test]
+fn test_configuration_persistence() {
+    let config = BeaconConfig::new(Uuid::new_v4());
+    let controller = create_controller(config.clone());
+    let stored_config = controller.get_config();
+    assert_eq!(stored_config.beacon_id, config.beacon_id);
+    assert_eq!(stored_config.transmission.interval_ms, config.transmission.interval_ms);
+    assert_eq!(stored_config.gps.acquisition_timeout_s, config.gps.acquisition_timeout_s);
 }

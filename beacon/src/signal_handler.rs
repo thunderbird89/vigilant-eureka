@@ -142,54 +142,37 @@ impl SignalHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use crate::beacon_controller::gps_manager_config;
+    use shared_positioning::{
+        BeaconConfig, MockCommunicationManager, MockGpsManager, MockPowerManager, MockTransceiver,
+    };
     use uuid::Uuid;
     
     #[tokio::test]
     async fn test_config_reload() {
-        // Create temporary config file
-        let temp_file = NamedTempFile::new().unwrap();
-        let config_path = temp_file.path().with_extension("toml");
+        let dir = tempfile::tempdir().unwrap();
+        let config_manager = ConfigManager::new(dir.path().join("beacon.toml"));
         
-        let config_manager = ConfigManager::new(config_path);
-        
-        // Create initial configuration
-        let initial_config = crate::beacon_controller::BeaconConfig {
-            beacon_id: Uuid::new_v4(),
-            transmission_interval_ms: 5000,
-            message_version: crate::beacon_controller::MessageVersion::V3,
-            gps_config: shared_positioning::GpsConfig::default(),
-            power_config: shared_positioning::PowerConfig::default(),
-            communication_config: shared_positioning::CommunicationConfig::default(),
-            emergency_config: crate::beacon_controller::EmergencyConfig::default(),
-        };
-        
-        // Save initial configuration
-        config_manager.save_config(&initial_config).await.unwrap();
-        
-        // Create beacon controller
-        let gps_manager = shared_positioning::MockGpsManager::with_test_positions(
-            initial_config.gps_config.clone()
+        let initial_config = BeaconConfig::new(Uuid::new_v4());
+        let beacon_controller: ConcreteBeaconController = BeaconController::new(
+            initial_config.clone(),
+            MockGpsManager::with_test_positions(gps_manager_config(&initial_config.gps)).unwrap(),
+            MockPowerManager::new(),
+            MockCommunicationManager::new(),
+            MockTransceiver::new(1),
         ).unwrap();
-        let power_manager = shared_positioning::MockPowerManager::new();
-        let communication_manager = shared_positioning::MockCommunicationManager::new();
-        let transceiver = shared_positioning::MockTransceiver::new(1);
-        
-        let beacon_controller: ConcreteBeaconController = crate::beacon_controller::BeaconController::new(
-            initial_config,
-            gps_manager,
-            power_manager,
-            communication_manager,
-            transceiver,
-        ).unwrap();
-        
         let beacon_controller = Arc::new(RwLock::new(beacon_controller));
         
-        // Create signal handler
-        let signal_handler = SignalHandler::new(beacon_controller.clone(), config_manager);
+        let mut changed_config = initial_config;
+        changed_config.transmission.interval_ms = 7000;
+        changed_config.hardware.transducer_depth_m = 3.0;
+        config_manager.save_config(&changed_config).await.unwrap();
         
-        // Test configuration reload
-        let result = signal_handler.handle_config_reload().await;
-        assert!(result.is_ok(), "Config reload should succeed: {:?}", result);
+        let signal_handler = SignalHandler::new(beacon_controller.clone(), config_manager);
+        signal_handler.handle_config_reload().await.unwrap();
+        
+        let controller = beacon_controller.read().await;
+        assert_eq!(controller.get_config().transmission.interval_ms, 7000);
+        assert_eq!(controller.get_config().hardware.transducer_depth_m, 3.0);
     }
 }

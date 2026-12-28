@@ -62,7 +62,7 @@ impl Default for BeaconConfigTemplate {
     fn default() -> Self {
         Self {
             transmission_interval_ms: 5000,
-            message_version: MessageVersion::V3,
+            message_version: MessageVersion::V4,
             gps_config: GpsConfig::default(),
             power_config: PowerConfig::default(),
             communication_config: CommunicationConfig::default(),
@@ -206,6 +206,7 @@ impl ConfigGenerator {
                 config.gps.accuracy_threshold_m = 2.0;
             }
             DeploymentType::Anchored { depth_m } => {
+                config.hardware.transducer_depth_m = f64::from(depth_m);
                 // Anchored beacons may have intermittent GPS
                 if depth_m > 10.0 {
                     config.gps.acquisition_timeout_s = 120;
@@ -452,7 +453,8 @@ impl RemoteConfigManager {
             // Get existing beacon configuration to preserve beacon ID
             if let Some(deployment) = self.fleet.beacons.get(&beacon_id) {
                 let mut new_config = config_generator.generate_beacon_config(Some(beacon_id));
-                // Preserve any beacon-specific settings if needed
+                // Pins and transducer depth belong to the beacon, not to the template
+                new_config.hardware = deployment.config.hardware.clone();
                 config_updates.insert(beacon_id, new_config);
             }
         }
@@ -958,4 +960,71 @@ pub struct FleetDeploymentReport {
     pub fleet_summary: FleetSummary,
     pub site_reports: HashMap<String, SiteDeploymentReport>,
     pub generated_at: SystemTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    
+    fn site(deployment_type: DeploymentType) -> DeploymentSite {
+        DeploymentSite {
+            site_id: "site".to_string(),
+            name: "Site".to_string(),
+            location: GeodeticPosition { latitude: 32.0, longitude: 45.0, depth: 0.0 }.into(),
+            deployment_type,
+            environmental_conditions: EnvironmentalConditions {
+                temperature_range_c: (5.0, 25.0),
+                wave_height_m: 1.0,
+                current_speed_ms: 0.5,
+                salinity_ppt: 35.0,
+            },
+            expected_beacons: 1,
+        }
+    }
+    
+    #[tokio::test]
+    async fn anchored_beacons_are_configured_with_their_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        for (deployment_type, depth_m) in [
+            (DeploymentType::Surface, 0.0),
+            (DeploymentType::Anchored { depth_m: 5.0 }, 5.0),
+            (DeploymentType::Anchored { depth_m: 40.0 }, 40.0),
+        ] {
+            let deployments = ConfigGenerator::new()
+                .generate_deployment_configs(&site(deployment_type), 1, dir.path())
+                .await
+                .unwrap();
+            let path = dir.path().join(format!("beacon_{}.toml", deployments[0].beacon_id));
+            let config = ConfigManager::new(path).load_config().await.unwrap();
+            assert_eq!(config.hardware.transducer_depth_m, depth_m);
+            assert_eq!(config.transmission.message_version, MessageVersion::V4);
+        }
+    }
+    
+    #[tokio::test]
+    async fn applying_a_template_keeps_the_depth_of_the_beacon() {
+        let beacon_id = Uuid::new_v4();
+        let mut config = BeaconConfig::new(beacon_id);
+        config.hardware.transducer_depth_m = 12.0;
+        let deployment = BeaconDeployment {
+            beacon_id,
+            site_id: "site".to_string(),
+            deployment_position: None,
+            deployment_time: SystemTime::now(),
+            expected_battery_life_days: 30,
+            maintenance_schedule_days: 30,
+            config,
+        };
+        let mut manager = RemoteConfigManager::new(BeaconFleet {
+            fleet_id: "fleet".to_string(),
+            name: "Fleet".to_string(),
+            beacons: HashMap::from([(beacon_id, deployment)]),
+            sites: HashMap::new(),
+            created_at: SystemTime::now(),
+            last_updated: SystemTime::now(),
+        });
+        // The simulated network drops some updates; the depth must survive either way
+        manager.apply_template_to_beacons(vec![beacon_id], BeaconConfigTemplate::default()).await.unwrap();
+        assert_eq!(manager.get_fleet().beacons[&beacon_id].config.hardware.transducer_depth_m, 12.0);
+    }
 }

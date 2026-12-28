@@ -2,11 +2,11 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::config::ConfigManager;
-use crate::beacon_controller::BeaconController;
+use crate::beacon_controller::{gps_manager_config, BeaconController};
 use crate::deployment::{
     ConfigGenerator, BeaconConfigTemplate, DeploymentSite, DeploymentType,
     EnvironmentalConditions, FleetManager, DeploymentValidator, RemoteConfigManager,
@@ -14,7 +14,6 @@ use crate::deployment::{
 };
 use shared_positioning::{
     MockGpsManager, MockPowerManager, MockCommunicationManager, MockTransceiver,
-    GeodeticPosition, gps_manager::GnssConstellation,
 };
 
 // Type alias for the concrete beacon controller type
@@ -76,7 +75,7 @@ impl StatusCommand {
             .context("Failed to load configuration")?;
         
         // Create temporary beacon controller for status checking
-        let beacon_controller = create_temp_beacon_controller(config).await
+        let beacon_controller = create_simulated_controller(config)
             .context("Failed to create beacon controller for status check")?;
         
         let status = beacon_controller.get_status();
@@ -178,7 +177,7 @@ impl DiagnosticCommand {
             .context("Failed to load configuration")?;
         
         // Create temporary beacon controller for diagnostics
-        let beacon_controller = create_temp_beacon_controller(config).await
+        let beacon_controller = create_simulated_controller(config)
             .context("Failed to create beacon controller for diagnostics")?;
         
         println!("=== BEACON DIAGNOSTICS ===");
@@ -424,25 +423,13 @@ impl DiagnosticCommand {
     }
 }
 
-async fn create_temp_beacon_controller(config: shared_positioning::BeaconConfig) -> Result<ConcreteBeaconController> {
-    // Create mock managers for status checking
-    let gps_config = shared_positioning::GpsConfig {
-        acquisition_timeout_s: config.gps.acquisition_timeout_s,
-        update_interval_s: config.gps.update_interval_s,
-        min_satellite_count: config.gps.min_satellite_count,
-        accuracy_threshold_m: config.gps.accuracy_threshold_m,
-        cold_start_timeout_s: config.gps.cold_start_timeout_s,
-        enabled_constellations: vec![GnssConstellation::GPS],
-        constellation_priorities: std::collections::HashMap::new(),
-        min_elevation_deg: 10.0,
-        max_hdop: 5.0,
-        max_vdop: 5.0,
-        spoofing_detection_enabled: false,
-        dead_reckoning_enabled: false,
-        position_prediction_enabled: false,
-        quality_scoring_enabled: false,
-    };
-    let gps_manager = MockGpsManager::with_test_positions(gps_config)
+/// Create a controller on simulated hardware. There are no drivers yet.
+pub fn create_simulated_controller(config: shared_positioning::BeaconConfig) -> Result<ConcreteBeaconController> {
+    warn!("SIMULATED HARDWARE: GPS, transceiver, battery and communication are mocks. \
+           The positions are made up and nothing is sent into the water. \
+           Do not use this beacon for navigation.");
+    
+    let gps_manager = MockGpsManager::with_test_positions(gps_manager_config(&config.gps))
         .context("Failed to create GPS manager")?;
     
     let power_manager = MockPowerManager::new();

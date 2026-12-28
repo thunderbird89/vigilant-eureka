@@ -483,7 +483,8 @@ EXAMPLES:
 "#)]
     Daemon {
         /// Status update interval in seconds
-        #[arg(long, default_value = "30", help = "Status update interval in seconds")]
+        #[arg(long, default_value = "30", help = "Status update interval in seconds",
+              value_parser = clap::value_parser!(u64).range(1..))]
         status_interval: u64,
         
         /// Start all beacons, also those that were stopped when the state was saved
@@ -992,9 +993,7 @@ fn validate_depth(s: &str) -> Result<f64, String> {
 
 fn validate_interval(s: &str) -> Result<u32, String> {
     let interval: u32 = s.parse().map_err(|_| "Invalid interval format")?;
-    if interval < 100 || interval > 300_000 {
-        return Err("Interval must be between 100 and 300000 milliseconds".to_string());
-    }
+    crate::config::validate_transmission_interval(interval).map_err(|e| e.to_string())?;
     Ok(interval)
 }
 

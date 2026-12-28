@@ -139,6 +139,7 @@ impl VirtualBeacon {
         if self.is_running {
             return Err(EmulatorError::ConfigError("Beacon is already running".to_string()));
         }
+        Self::check_interval(&self.config)?;
         
         self.is_running = true;
         self.start_time = Some(SystemTime::now());
@@ -229,8 +230,17 @@ impl VirtualBeacon {
         Ok(())
     }
     
+    /// The timer of the transmission task panics on an interval of 0.
+    pub(crate) fn check_interval(config: &BeaconConfig) -> Result<(), EmulatorError> {
+        if config.transmission.interval_ms == 0 {
+            return Err(EmulatorError::ConfigError("Transmission interval must not be 0".to_string()));
+        }
+        Ok(())
+    }
+    
     /// Update beacon configuration
     pub fn update_config(&mut self, new_config: BeaconConfig) -> Result<(), EmulatorError> {
+        Self::check_interval(&new_config)?;
         self.config = new_config.clone();
         
         if let Some(control_tx) = &self.control_tx {

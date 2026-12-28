@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
+use crate::config::validate_transmission_interval;
 use tokio::task::JoinHandle;
 use tokio::sync::RwLock;
 use serde::{Serialize, Deserialize};
@@ -133,6 +134,7 @@ impl EmulatorManager {
             default_config.beacon_id = beacon_id;
             default_config
         });
+        VirtualBeacon::check_interval(&beacon_config)?;
         
         let virtual_channel = {
             let mut comm_space = self.communication_space.write().await;
@@ -604,6 +606,7 @@ impl EmulatorManager {
         
         // Validate scenario parameters
         validate_scenario_parameters(&scenario_type, count, spacing)?;
+        validate_transmission_interval(interval_ms)?;
         
         // Generate beacon positions
         let positions = generate_scenario_positions(&scenario_type, count, spacing, &center)?;
@@ -1537,6 +1540,87 @@ mod tests {
         let status = reloaded.get_beacon_status(id).unwrap();
         assert_eq!(status.config.transmission.message_version, BeaconMessageVersion::V3);
         assert_eq!(status.position, create_test_position());
+    }
+
+    // Regression: an interval of 0 made the transmission task panic, while the beacon
+    // was reported as running.
+    #[tokio::test]
+    async fn impossible_intervals_are_refused() {
+        fn assert_refused<T: std::fmt::Debug>(result: Result<T, EmulatorError>) {
+            assert!(
+                matches!(&result, Err(EmulatorError::ConfigError(text)) if text.contains("interval")),
+                "{result:?}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_state(&dir);
+        let id = manager.create_beacon(None, create_test_position(), None).await.unwrap();
+        let mut config = manager.get_beacon_status(id).unwrap().config;
+        for interval_ms in [0, 99, 300_001] {
+            assert_refused(manager.create_scenario_with_interval(
+                ScenarioType::Triangle, 3, 100.0, create_test_position(), interval_ms,
+            ).await);
+        }
+        config.transmission.interval_ms = 0;
+        assert_refused(manager.create_beacon(None, create_test_position(), Some(config.clone())).await);
+        assert_refused(manager.update_beacon_config(id, config.clone()).await);
+        assert_eq!(manager.get_total_beacon_count(), 1);
+        assert_eq!(manager.get_beacon_status(id).unwrap().config.transmission.interval_ms, 5000);
+
+        // A state file of an older version can contain one. It must load, so that the
+        // beacon can be corrected, but the beacon must not count as running.
+        let path = manager.get_state_file_path().clone();
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        state["beacons"][0]["config"]["transmission"]["interval_ms"] = 0.into();
+        state["beacons"][0]["intended_running"] = true.into();
+        std::fs::write(&path, state.to_string()).unwrap();
+        let mut reloaded = manager_with_state(&dir);
+        reloaded.load_state().await.unwrap();
+        assert!(!reloaded.get_beacon_status(id).unwrap().is_running);
+        assert_refused(reloaded.start_beacon(id).await);
+        config.transmission.interval_ms = 100;
+        reloaded.update_beacon_config(id, config).await.unwrap();
+        reloaded.start_beacon(id).await.unwrap();
+        assert!(reloaded.get_beacon_status(id).unwrap().is_running);
+    }
+
+    #[tokio::test]
+    async fn batches_with_impossible_intervals_are_refused() {
+        use crate::batch::{BatchConfig, BatchExecutor};
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_state(&dir);
+        let id = manager.create_beacon(None, create_test_position(), None).await.unwrap();
+        for operation in [
+            serde_json::json!({"type": "create_beacon", "position": [32.0, 45.0, 10.0], "interval": 0}),
+            serde_json::json!({"type": "create_scenario", "scenario_type": "triangle", "count": 3,
+                "spacing": 100.0, "center": [32.0, 45.0, 10.0], "start_all": true, "interval": 0}),
+            serde_json::json!({"type": "update_beacon", "id": id, "interval": 99, "restart": true}),
+        ] {
+            let config: BatchConfig = serde_json::from_value(serde_json::json!({"operations": [operation]})).unwrap();
+            let executor = BatchExecutor::new(&mut manager);
+            assert!(
+                matches!(executor.validate_batch(&config), Err(EmulatorError::ConfigError(text)) if text.contains("interval")),
+                "{config:?}"
+            );
+            let result = BatchExecutor::new(&mut manager).execute_batch(config).await.unwrap();
+            assert_eq!((result.successful_operations, result.failed_operations), (0, 1), "{result:?}");
+        }
+        assert_eq!(manager.get_total_beacon_count(), 1);
+
+        // The interval is documented as unused with a file
+        let config: BatchConfig = serde_json::from_value(serde_json::json!({"operations": [
+            {"type": "create_beacon", "position": [32.0, 45.0, 10.0], "interval": 0, "config_file": "beacon.toml"}
+        ]})).unwrap();
+        assert_eq!(BatchExecutor::new(&mut manager).validate_batch(&config).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn daemon_status_interval_must_not_be_zero() {
+        use clap::Parser;
+        let parse = |seconds| crate::cli::Cli::try_parse_from(["beacon-emulator", "daemon", "--status-interval", seconds]);
+        assert!(parse("1").is_ok());
+        assert_eq!(parse("0").err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     // Regression: updates and scenarios were lost unless a beacon was started afterwards.

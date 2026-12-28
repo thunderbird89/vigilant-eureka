@@ -190,7 +190,7 @@ beacon-emulator update <BEACON_ID> [OPTIONS]
 
 **Options:**
 - `--position <lat,lon,depth>`: New position coordinates
-- `--interval <ms>`: New transmission interval in milliseconds
+- `--interval <ms>`: New transmission interval in milliseconds (range: 100-300000)
 - `--movement <pattern>`: New movement pattern
 - `--restart`: Restart beacon to apply changes
 
@@ -248,7 +248,7 @@ beacon-emulator scenario <SCENARIO_TYPE> [OPTIONS]
 - `--spacing <meters>`: Distance between adjacent beacons (default: 100.0)
 - `--center <lat,lon,depth>`: Center point of arrangement (default: 32.123,45.476,10.0)
 - `--start-all`: Start all created beacons immediately
-- `--interval <ms>`: Transmission interval for all beacons (default: 5000)
+- `--interval <ms>`: Transmission interval for all beacons (default: 5000, range: 100-300000)
 
 **Examples:**
 ```bash
@@ -331,7 +331,7 @@ beacon-emulator daemon [OPTIONS]
 ```
 
 **Options:**
-- `--status-interval <seconds>`: Status update interval (default: 30)
+- `--status-interval <seconds>`: Status update interval (default: 30, at least 1)
 - `--auto-start`: Start all beacons. Those that were running when the state was saved start without it
 - `--background`: Run in background mode with minimal output
 - `--sound-speed <m/s>`: Sound speed used to model the travel time to receivers that state their position (default: 1500, range: 1400-1600)

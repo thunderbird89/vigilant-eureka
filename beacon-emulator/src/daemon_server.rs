@@ -1,3 +1,4 @@
+use crate::config::validate_transmission_interval;
 use crate::{
     EmulatorManager, EmulatorError,
     daemon_protocol::{DaemonCommand, DaemonResponse, get_socket_path, state_directory}
@@ -327,11 +328,7 @@ impl DaemonServer {
         
         // Update interval if provided (requires restart)
         if let Some(new_interval) = interval {
-            if new_interval < 100 || new_interval > 300_000 {
-                return Err(EmulatorError::ConfigError(
-                    "Interval must be between 100 and 300000 milliseconds".to_string()
-                ));
-            }
+            validate_transmission_interval(new_interval)?;
             
             // Get current config and update interval
             let mut config = beacon_status.config;

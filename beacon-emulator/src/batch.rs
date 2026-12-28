@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 use shared_positioning::GeodeticPosition;
+use crate::config::validate_transmission_interval;
 use crate::{EmulatorManager, EmulatorError, MovementPattern, ScenarioType, ExportFormat};
 use tokio::time::sleep;
 use tracing::{info, warn, error, debug};
@@ -274,6 +275,7 @@ impl<'a> BatchExecutor<'a> {
     }
 
     async fn execute_operation(&mut self, operation: BatchOperation) -> Result<String, EmulatorError> {
+        self.validate_operation(&operation)?;
         match operation {
             BatchOperation::CreateBeacon { id, position, interval, movement, start, config_file } => {
                 let pos = GeodeticPosition {
@@ -423,7 +425,7 @@ impl<'a> BatchExecutor<'a> {
 
     fn validate_operation(&self, operation: &BatchOperation) -> Result<Option<String>, EmulatorError> {
         match operation {
-            BatchOperation::CreateBeacon { position, interval, .. } => {
+            BatchOperation::CreateBeacon { position, interval, config_file, .. } => {
                 // Validate position
                 if position[0] < -90.0 || position[0] > 90.0 {
                     return Err(EmulatorError::ConfigError("Invalid latitude".to_string()));
@@ -435,15 +437,15 @@ impl<'a> BatchExecutor<'a> {
                     return Err(EmulatorError::ConfigError("Invalid depth".to_string()));
                 }
 
-                // Validate interval
-                if *interval < 100 || *interval > 300_000 {
-                    return Err(EmulatorError::ConfigError("Invalid transmission interval".to_string()));
+                // The file has its own interval
+                if config_file.is_none() {
+                    validate_transmission_interval(*interval)?;
                 }
 
                 Ok(None)
             }
 
-            BatchOperation::CreateScenario { count, spacing, center, .. } => {
+            BatchOperation::CreateScenario { count, spacing, center, interval, .. } => {
                 // Validate center position
                 if center[0] < -90.0 || center[0] > 90.0 {
                     return Err(EmulatorError::ConfigError("Invalid center latitude".to_string()));
@@ -462,7 +464,13 @@ impl<'a> BatchExecutor<'a> {
                 if *spacing <= 0.0 || *spacing > 10000.0 {
                     return Err(EmulatorError::ConfigError("Invalid spacing".to_string()));
                 }
+                validate_transmission_interval(*interval)?;
 
+                Ok(None)
+            }
+
+            BatchOperation::UpdateBeacon { interval: Some(interval), .. } => {
+                validate_transmission_interval(*interval)?;
                 Ok(None)
             }
 

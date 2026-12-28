@@ -38,6 +38,16 @@ pub struct ValidationRules {
     pub max_battery_threshold_percent: f32,
 }
 
+/// Check a transmission interval that a user has entered.
+pub(crate) fn validate_transmission_interval(interval_ms: u32) -> Result<(), EmulatorError> {
+    if !(100..=300_000).contains(&interval_ms) {
+        return Err(EmulatorError::ConfigError(
+            "Transmission interval must be between 100 and 300000 milliseconds".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl Default for ValidationRules {
     fn default() -> Self {
         Self {

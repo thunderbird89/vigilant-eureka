@@ -205,7 +205,8 @@ We'll create a square formation with known positions to test positioning accurac
    `--sim-position` is the true position of the simulated receiver. The emulator needs it to model the
    travel time of the signals; without it no position can be computed. `--depth` is the reading of the
    pressure sensor. The beacons are all at the same depth, so without it the receiver reports
-   `Depth: not determined`.
+   `Depth: not determined` or, away from the centre of the beacons and without `--sound-speed`, no
+   position at all.
 
 2. **Monitor both systems:**
    ```bash
@@ -430,7 +431,8 @@ This tutorial demonstrates end-to-end testing with virtual receivers.
 
 1. **Create beacons on different channels:**
    ```bash
-   # Channel A beacons. Each daemon needs its own state file and port
+   # Channel A beacons. Each daemon needs its own state file and port. Commands reach the
+   # daemon that uses the same --state-file
    beacon-emulator --channel channel_a --state-file a.json scenario triangle --count 3 --spacing 100 \
                                                          --center 32.0,45.0,10.0 \
                                                          --start-all
@@ -449,17 +451,17 @@ This tutorial demonstrates end-to-end testing with virtual receivers.
 
 3. **Start receivers on different channels:**
    ```bash
-   cargo run -p receiver -- virtual --channel channel_a --port 8765 --max-age 10 \
+   cargo run -p receiver -- virtual --channel channel_a --port 8765 \
        --sim-position 32.0002,45.0002,30 --depth 30 &
-   cargo run -p receiver -- virtual --channel channel_b --port 8766 --max-age 10 \
+   cargo run -p receiver -- virtual --channel channel_b --port 8766 \
        --sim-position 32.1002,45.1002,30 --depth 30 &
    ```
 
 4. **Verify isolation:**
    ```bash
-   # Monitor each channel separately
-   beacon-emulator --channel channel_a monitor --compact &
-   beacon-emulator --channel channel_b monitor --compact &
+   # Each daemon lists only its own beacons, and each receiver finds its own position
+   beacon-emulator --state-file a.json list
+   beacon-emulator --state-file b.json list
    ```
 
 ## Automated Testing Workflows

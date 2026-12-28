@@ -162,7 +162,8 @@ pub struct PositionFix {
     /// Half-width of the 95 % depth interval, also if `depth_m` is `None`
     pub vertical_accuracy_m: f64,
     /// The same two if any one of the anchors is faulty by any amount. Infinite if
-    /// the others do not give a position.
+    /// the others do not give a position. `warnings` mentions them only if they exceed
+    /// the acceptance limits, so show them with every fix.
     pub single_fault_horizontal_m: f64,
     pub single_fault_vertical_m: f64,
     /// Condition number of the least-squares problem; large means weak geometry
@@ -235,6 +236,7 @@ struct Separation {
     /// The largest of these over the measurements that the others contradict
     suspected_horizontal_m: f64,
     suspected_vertical_m: f64,
+    suspects: Vec<String>,
 }
 
 /// Compare the estimate with those without each measurement in turn.
@@ -264,13 +266,13 @@ fn separate(
         single_fault_vertical_m: 0.0,
         suspected_horizontal_m: 0.0,
         suspected_vertical_m: 0.0,
+        suspects: Vec::new(),
     };
-    let mut suspects = Vec::new();
     let mut largest_improvement: f64 = 0.0;
     let mut suspect = |id: &str, (horizontal, vertical, cost): (f64, f64, f64), separation: &mut Separation| {
         let improvement = estimate.best.cost - cost;
         if improvement > CHI2_99_1DOF {
-            suspects.push(id.to_string());
+            separation.suspects.push(id.to_string());
             largest_improvement = largest_improvement.max(improvement);
             separation.suspected_horizontal_m = separation.suspected_horizontal_m.max(horizontal);
             separation.suspected_vertical_m = separation.suspected_vertical_m.max(vertical);
@@ -296,7 +298,7 @@ fn separate(
         return Err(PositioningError::InconsistentMeasurements {
             chi_squared: largest_improvement,
             limit: CHI2_99_1DOF,
-            suspect_anchors: suspects,
+            suspect_anchors: separation.suspects,
         });
     }
     Ok(separation)
@@ -410,6 +412,9 @@ fn isolate_fault(
 struct Minimum {
     state: Vector3<f64>,
     cost: f64,
+    /// Best point on the surface, but deeper is better on either side of it. Over a
+    /// nearly straight line of buoys it leads to positions on the other side.
+    saddle: bool,
 }
 
 /// Which directions a minimisation may move in.
@@ -450,7 +455,7 @@ struct Problem {
     anchors: Vec<Vector3<f64>>,
     /// Measured ranges, followed by the measured depth if there is one
     measured: DVector<f64>,
-    has_depth: bool,
+    depth: Option<DepthReading>,
     /// Inverse of the Cholesky factor of the measurement covariance
     whitening: DMatrix<f64>,
     /// How far the receiver may have moved since the oldest signal arrived
@@ -489,7 +494,10 @@ impl Problem {
         }
         if let Some(reading) = depth {
             measured[count] = reading.depth_m;
-            covariance[(count, count)] = reading.sigma_m.powi(2);
+            // The reading is current. The receiver may have moved up or down since the
+            // newest signal arrived.
+            covariance[(count, count)] =
+                reading.sigma_m.powi(2) + (config.max_receiver_speed_mps / 2.0 * newest).powi(2);
         }
         let whitening = covariance
             .cholesky()
@@ -518,7 +526,7 @@ impl Problem {
             ids: observations.iter().map(|a| a.id.clone()).collect(),
             anchors: positions.to_vec(),
             measured,
-            has_depth: depth.is_some(),
+            depth,
             whitening,
             motion_m: config.max_receiver_speed_mps * oldest,
             extents,
@@ -560,7 +568,7 @@ impl Problem {
             jacobian[(i, 1)] = direction.y + direction.z * state.y / MEAN_EARTH_RADIUS_M;
             jacobian[(i, 2)] = direction.z;
         }
-        if self.has_depth {
+        if self.depth.is_some() {
             let row = self.anchors.len();
             residuals[row] += state.z;
             jacobian[(row, 2)] = 1.0;
@@ -628,11 +636,11 @@ impl Problem {
                 cost = candidate_cost;
                 damping = (damping * 0.2).max(1e-12);
                 if settled {
-                    return Some(Minimum { state, cost });
+                    return Some(Minimum { state, cost, saddle: false });
                 }
             } else {
                 if settled {
-                    return Some(Minimum { state, cost });
+                    return Some(Minimum { state, cost, saddle: false });
                 }
                 damping *= 5.0;
             }
@@ -701,7 +709,7 @@ impl Problem {
             .unwrap_or(0);
         let range = self.measured[nearest].max(1.0);
         let anchor = self.anchors[nearest];
-        let depth = if self.has_depth { self.measured[self.anchors.len()] } else { anchor.z };
+        let depth = self.depth.map_or(anchor.z, |reading| reading.depth_m);
         let radius = (range * range - (depth - anchor.z).powi(2)).max(1.0).sqrt();
         (0..8)
             .map(|k| {
@@ -713,14 +721,12 @@ impl Problem {
 
     /// Add the minima that `start` leads to, below the surface and on it.
     fn descend(&self, start: Vector3<f64>, minima: &mut Vec<Minimum>) {
-        let mut add = |found: Minimum| {
+        let mut add = |mut found: Minimum| {
             // The plane of surface buoys is a saddle: deeper and higher both fit
             // better. The curvature of the earth puts it up to 1 m below the surface.
             let deeper = found.state + Vector3::new(0.0, 0.0, 0.5);
             let is_saddle = || self.minimise(deeper, Free::Horizontal).is_some_and(|m| m.cost < found.cost);
-            if found.state.z < 1.0 && is_saddle() {
-                return;
-            }
+            found.saddle = found.state.z < 1.0 && is_saddle();
             if minima.iter().all(|m| (m.state - found.state).norm() > 0.01) {
                 minima.push(found);
             }
@@ -787,17 +793,35 @@ impl Problem {
         Some(outside)
     }
 
+    /// Standard deviation at constant depth in the least certain horizontal
+    /// direction, and that direction.
+    fn weakest_horizontal(&self, state: &Vector3<f64>) -> (f64, Vector3<f64>) {
+        let normal = self.normal_equations(state).0;
+        let eigen = Matrix2::new(normal.m11, normal.m12, normal.m21, normal.m22).symmetric_eigen();
+        let weakest = eigen.eigenvalues.imin();
+        let axis = eigen.eigenvectors.column(weakest);
+        (1.0 / eigen.eigenvalues[weakest].max(0.0).sqrt(), Vector3::new(axis[0], axis[1], 0.0))
+    }
+
+    /// The minima that cannot be ruled out. A saddle belongs to the region around
+    /// other minima, so it only counts if it is inside the 95 % region.
+    fn plausible(minima: &[Minimum]) -> Vec<Minimum> {
+        let excess = |m: &Minimum| m.cost - minima[0].cost;
+        let limit = |m: &Minimum| if m.saddle { CHI2_95_2DOF } else { CHI2_99_3DOF };
+        minima.iter().copied().filter(|m| excess(m) <= limit(m)).collect()
+    }
+
     /// Everything that fits, and the best position in it.
     fn estimate(&self, minima: &[Minimum]) -> Result<Estimate, PositioningError> {
         let not_converged = || failure("uncertainty estimate did not converge", self.anchors.len());
         let best = minima[0];
-        let plausible: Vec<Minimum> =
-            minima.iter().copied().filter(|m| m.cost <= best.cost + CHI2_99_3DOF).collect();
+        let plausible = Self::plausible(minima);
 
         // The minima and the ends of their depth intervals
         let mut extremes = plausible.clone();
         for minimum in &plausible {
-            let acceptable = minimum.cost + CHI2_95_1DOF;
+            let acceptable =
+                if minimum.saddle { best.cost + CHI2_95_2DOF } else { minimum.cost + CHI2_95_1DOF };
             for direction in [-Vector3::z(), Vector3::z()] {
                 let end = self.limit(minimum, direction, Free::Horizontal, acceptable);
                 extremes.push(end.ok_or_else(not_converged)?);
@@ -814,30 +838,40 @@ impl Problem {
 
         // At this depth: the profile along the weakest direction, which is wider
         // than the linear estimate close to an anchor
-        let (normal, _) = self.normal_equations(&state);
-        let eigen = Matrix2::new(normal.m11, normal.m12, normal.m21, normal.m22).symmetric_eigen();
-        let weakest = eigen.eigenvalues.imin();
-        let linear = CHI2_95_2DOF.sqrt() / eigen.eigenvalues[weakest].max(0.0).sqrt();
-        let axis = eigen.eigenvectors.column(weakest);
-        let axis = Vector3::new(axis[0], axis[1], 0.0);
+        let (sigma, axis) = self.weakest_horizontal(&state);
         let across = Free::Along(Vector3::new(-axis.y, axis.x, 0.0));
-        let mut at_depth = linear;
+        let mut at_depth = RADIUS_95 * sigma;
         for direction in [axis, -axis] {
             let end = self.limit(&centre, direction, across, centre.cost + CHI2_95_2DOF);
             at_depth = at_depth.max((end.ok_or_else(not_converged)?.state - state).norm());
         }
-        let with_depth = extremes.iter().map(|m| (m.state - state).xy().norm()).fold(0.0, f64::max);
+        // The unknown depth is not a random error: a receiver at the surface is
+        // always at the end of the interval, and only the rest varies around it,
+        // mostly along the weakest direction
+        let spread = extremes
+            .iter()
+            .map(|m| (m.state - state).xy().norm() + CHI2_95_1DOF.sqrt() * self.weakest_horizontal(&m.state).0)
+            .fold(at_depth, f64::max);
 
-        // The depth reading is current, the ranges are not
-        let vertical_motion = if self.has_depth { 0.0 } else { self.motion_m };
+        // This is the depth where the signals arrived. The receiver may have moved
+        // since, and then the depth sensor alone is the better source.
+        let mut state = state;
+        let mut vertical_accuracy_m = (deepest - shallowest) / 2.0 + self.motion_m;
+        if let Some(reading) = self.depth {
+            let sensor_accuracy_m = CHI2_95_1DOF.sqrt() * reading.sigma_m;
+            if sensor_accuracy_m < vertical_accuracy_m {
+                state.z = reading.depth_m;
+                vertical_accuracy_m = sensor_accuracy_m;
+            }
+        }
         Ok(Estimate {
             best,
             state,
             plausible,
             shallowest,
             deepest,
-            horizontal_accuracy_m: at_depth.hypot(with_depth) + self.motion_m,
-            vertical_accuracy_m: (deepest - shallowest) / 2.0 + vertical_motion,
+            horizontal_accuracy_m: spread + self.motion_m,
+            vertical_accuracy_m,
         })
     }
 
@@ -908,7 +942,17 @@ impl Problem {
         } else if depth_known && vertical > config.max_vertical_accuracy_m {
             warnings.push(format!("Weak cross-check: with one faulty anchor the depth can be {vertical:.0} m off"));
         }
-        if !depth_known {
+        let doubtful = horizontal_accuracy_m > estimate.horizontal_accuracy_m
+            || vertical_accuracy_m > estimate.vertical_accuracy_m;
+        if doubtful {
+            warnings.push(format!(
+                "Disagrees with the other measurements, accuracy reduced: {}",
+                separation.suspects.join(", ")
+            ));
+        }
+        if !depth_known && doubtful && estimate.vertical_accuracy_m <= config.max_vertical_accuracy_m {
+            warnings.push("Depth is not determined because of the disagreement".to_string());
+        } else if !depth_known {
             warnings.push(format!(
                 "Depth is not determined (between {shallowest:.0} and {deepest:.0} m); use a depth sensor"
             ));

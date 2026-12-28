@@ -316,6 +316,15 @@ fn sample_anchors() -> Result<Vec<Anchor>, serde_json::Error> {
     Ok(serde_json::from_str::<AnchorsJson>(SAMPLE_JSON)?.anchors)
 }
 
+/// How far off the horizontal position can be if any one of the anchors is faulty.
+fn describe_single_fault(fix: &PositionFix) -> String {
+    if fix.single_fault_horizontal_m.is_finite() {
+        format!("{:.1} m", fix.single_fault_horizontal_m)
+    } else {
+        "cannot be determined".to_string()
+    }
+}
+
 /// Everything there is to know about a fix, one item per line.
 pub fn describe_fix(fix: &PositionFix) -> String {
     let depth = fix.depth_m.map_or("not determined".to_string(), |depth| format!("{depth:.2} m"));
@@ -329,6 +338,7 @@ pub fn describe_fix(fix: &PositionFix) -> String {
             "Accuracy (95 %): horizontal {:.2} m, vertical {:.2} m",
             fix.horizontal_accuracy_m, fix.vertical_accuracy_m
         ),
+        format!("Horizontal accuracy if one anchor is faulty: {}", describe_single_fault(fix)),
         format!(
             "Geometry: condition number {:.1}, HDOP {:.2}, VDOP {:.2}, redundancy {}",
             fix.condition_number, fix.hdop, fix.vdop, fix.redundancy
@@ -424,6 +434,14 @@ pub fn coordinate_system_management_demo() {
     coordinate_system_demo::coordinate_system_demo();
 }
 
+/// Default of `--max-age` in seconds. It must exceed the interval at which the
+/// beacons transmit, 5 s by default in the emulator, or beacons drop out between
+/// two transmissions. The 2 s on top cover travel time and delays. More would do
+/// harm: the motion since the oldest signal is added to the accuracy, so at 1 m/s a
+/// signal older than 6 to 8 s takes the whole fix beyond the limit of 10 m. A
+/// beacon that fell silent must be dropped before that, for the others to be used.
+const DEFAULT_MAX_AGE_S: u64 = 7;
+
 /// Errors shown to the user; `main` prints the message
 type Error = Box<dyn std::error::Error>;
 
@@ -437,7 +455,7 @@ pub struct Cli {
 }
 
 /// Measurements and error estimates for the solver
-#[derive(Args, Default)]
+#[derive(Args)]
 pub struct SolverOptions {
     /// Depth from the pressure sensor of the receiver in metres
     #[arg(long, allow_negative_numbers = true)]
@@ -462,6 +480,11 @@ pub struct SolverOptions {
     /// Standard deviation of the offset between receiver and beacon clocks in ms [default: 1]
     #[arg(long)]
     clock_sigma_ms: Option<f64>,
+    
+    /// Highest speed of the receiver in m/s. The distance it may have moved since the
+    /// oldest signal arrived is added to the stated accuracy
+    #[arg(long, default_value_t = SolverConfig::default().max_receiver_speed_mps)]
+    max_speed: f64,
 }
 
 impl SolverOptions {
@@ -480,6 +503,7 @@ impl SolverOptions {
         if let Some(sigma) = self.clock_sigma_ms {
             config.clock_sigma_s = sigma / 1000.0;
         }
+        config.max_receiver_speed_mps = self.max_speed;
         config
     }
 }
@@ -523,8 +547,9 @@ pub enum ReceiverCommand {
         #[arg(short, long, default_value = "100", value_parser = clap::value_parser!(u32).range(1..))]
         max_attempts: u32,
         
-        /// Ignore beacons last heard longer ago than this, in seconds
-        #[arg(long, default_value = "5", value_parser = clap::value_parser!(u64).range(1..=3600))]
+        /// Ignore beacons last heard longer ago than this, in seconds. Must exceed the
+        /// transmission interval of the beacons
+        #[arg(long, default_value_t = DEFAULT_MAX_AGE_S, value_parser = clap::value_parser!(u64).range(1..=3600))]
         max_age: u64,
         
         /// Host of the beacon emulator
@@ -938,11 +963,13 @@ mod tests {
             assert!(text.contains(expected), "{expected} missing in {text}");
         }
         assert!(!text.contains("not determined") && !text.contains("Excluded"));
+        assert!(text.contains(&format!("faulty: {:.1} m\n", fix.single_fault_horizontal_m)), "{text}");
+        fix.single_fault_horizontal_m = f64::INFINITY;
         fix.depth_m = None;
         fix.excluded_anchors = vec!["009".to_string()];
         fix.warnings = vec!["careful".to_string()];
         let text = describe_fix(&fix);
-        for expected in ["Depth: not determined", "Excluded anchors: 009", "Warning: careful"] {
+        for expected in ["Depth: not determined", "one anchor is faulty: cannot be determined", "Excluded anchors: 009", "Warning: careful"] {
             assert!(text.contains(expected), "{expected} missing in {text}");
         }
     }
@@ -973,6 +1000,9 @@ mod tests {
             sound_speed_sigma_mps: 5.0, anchor_sigma_m: 3.0, clock_sigma_s: 0.007, ..SolverConfig::default()
         };
         assert_eq!(options.config(), expected);
+        
+        let expected = SolverConfig { max_receiver_speed_mps: 2.0, ..SolverConfig::default() };
+        assert_eq!(json_options(&["--max-speed", "2"]).config(), expected);
     }
 
     #[test]
@@ -991,6 +1021,24 @@ mod tests {
         for bad in [["--update-interval", "0"], ["--max-attempts", "0"], ["--max-age", "0"], ["--port", "65536"]] {
             assert!(Cli::try_parse_from(["receiver", "virtual"].iter().chain(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// Regression: the default age limit was equal to the default interval, so
+    /// beacons were missing whenever a signal was a little late.
+    #[test]
+    fn default_max_age_bridges_the_default_interval() {
+        let Some(ReceiverCommand::Virtual { max_age, solver, .. }) =
+            Cli::try_parse_from(["receiver", "virtual"]).unwrap().command
+        else {
+            panic!("wrong command")
+        };
+        let beacon = beacon_emulator::EmulatorConfigManager::create_default_beacon_config();
+        let interval_s = beacon.transmission.interval_ms / 1000;
+        assert!(max_age > interval_s as u64, "{max_age} {interval_s}");
+        // Shortly before the next signals the position must still be usable
+        let mut observations = observe(&sample_anchors().unwrap(), SAMPLE_TIME_MS);
+        observations.iter_mut().for_each(|o| o.age_s = interval_s as f64 + 0.5);
+        solver::solve(&observations, None, &solver.config()).unwrap();
     }
 
     #[test]

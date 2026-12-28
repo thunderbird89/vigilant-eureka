@@ -100,7 +100,7 @@ impl EmulatorManager {
     }
     
     /// Get the default state file path
-    fn get_default_state_file_path() -> PathBuf {
+    pub fn get_default_state_file_path() -> PathBuf {
         PathBuf::from("data/emulator_state.json")
     }
     
@@ -287,9 +287,10 @@ impl EmulatorManager {
         }
     }
     
-    /// Start all virtual beacons
+    /// Start all virtual beacons that are not running yet. Returns those it started.
     pub async fn start_all_beacons(&mut self) -> Result<Vec<Uuid>, EmulatorError> {
-        let beacon_ids: Vec<Uuid> = self.virtual_beacons.keys().cloned().collect();
+        let beacon_ids: Vec<Uuid> =
+            self.virtual_beacons.iter().filter(|(_, beacon)| !beacon.is_running()).map(|(id, _)| *id).collect();
         let mut started_beacons = Vec::new();
         let mut errors = Vec::new();
         

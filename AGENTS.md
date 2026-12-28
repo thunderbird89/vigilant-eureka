@@ -20,6 +20,7 @@ explicit error is always better than a plausible but wrong position.
 `beacon-emulator` and `receiver` talk over TCP on `127.0.0.1:8765`, exchanging
 `IpcMessage` from `shared-positioning/src/virtual_communication.rs`. TCP does not keep
 message boundaries: always use `encode_frame` and `FrameDecoder`.
+Emulator commands reach the daemon that uses the same `--state-file`.
 
 Every position comes from `solver::solve`. Do not add a second algorithm.
 
@@ -110,13 +111,13 @@ Rules:
 Measured 2026-12-28. Remove an entry when you fix it. Do not mistake these for
 regressions from your change, and do not add to them.
 
-- **Three anchors and a depth sensor hide a faulty anchor**: `solver.rs` warns that a fault would go unnoticed only if the redundancy is 0. The depth sensor raises it to 1, but hardly checks the ranges: a signal 30 ms late moves the sample position by 28 m at a stated accuracy of 3.3 m, without a warning.
 - **A beacon without GPS keeps broadcasting its last position**: `gps.max_fix_age_s` is not enforced, and `transmission_manager` sends queued positions without checking their age.
 - **`transducer_depth_m` defaults to 0** and nothing warns if it was never set.
 - **`emergency_beacon.rs`** sends DISTRESS and EMRG_ID messages as JSON, which `MessageParser` cannot read, reports a missing position as 0, 0, 0, and blocks while it retries.
 - **The demo recovery strategies in `shared-positioning/src/error_handling.rs`** suggest fewer anchors or stale data. The receiver does not act on them; do not wire them up.
-- **`beacon-emulator`**: `status` and `list` always show 0 messages sent and the starting position. The daemon keeps running without IPC if the port is taken. `daemon --auto-start` prints "already running" for beacons that did start.
-- **Coverage**: 68.9% lines, 71.6% functions over the whole workspace. By crate: `receiver` 92.2 / 92.7, `shared-positioning` 68.0 / 63.6, `beacon-emulator` 64.6 / 74.0, `beacon` 49.3 / 49.2. So `--fail-under` still fails. Lowest: `beacon`'s `cli.rs` and `main.rs`, `beacon-emulator`'s `daemon_server.rs`, `monitor.rs` and `scenario_templates.rs`, and `shared-positioning`'s `config.rs`, all 0%. The system tests stop the emulator daemon by killing it, so what runs in it is not counted.
+- **`beacon-emulator`**: `status` and `list` always show 0 messages sent and the starting position. The daemon keeps running without IPC if the port is taken.
+- **Older documentation describes commands and options that do not exist**, such as `beacon config update` and `beacon validate-config --strict`: `docs/api/cli-interface.md`, `docs/manuals/cli-tools.md`, `docs/deployment/quick-start.md` and `docs/troubleshooting/common-issues.md`. Trust `--help`.
+- **Coverage**: 68.9% lines, 71.6% functions over the whole workspace. By crate: `receiver` 92.2 / 92.7, `shared-positioning` 68.0 / 63.6, `beacon-emulator` 65.2 / 74.2, `beacon` 58.7 / 61.2. So `--fail-under` still fails. Lowest: `beacon-emulator`'s `daemon_server.rs`, `monitor.rs` and `scenario_templates.rs`, and `shared-positioning`'s `config.rs`, all 0%, and `beacon`'s `cli.rs`, 28%. The system tests stop the emulator daemon by killing it, so what runs in it is not counted.
 - **Compiler warnings**: `shared-positioning`, `beacon` and `beacon-emulator` have dozens of unused imports and variables.
 
 ## Before you finish

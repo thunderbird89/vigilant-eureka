@@ -1,9 +1,10 @@
 use crate::{
     EmulatorManager, EmulatorError,
-    daemon_protocol::{DaemonCommand, DaemonResponse, get_socket_path}
+    daemon_protocol::{DaemonCommand, DaemonResponse, get_socket_path, state_directory}
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, error, debug};
@@ -11,28 +12,18 @@ use tracing::{info, error, debug};
 pub struct DaemonServer {
     emulator: Arc<Mutex<EmulatorManager>>,
     listener: UnixListener,
+    socket_path: PathBuf,
 }
 
 impl DaemonServer {
     pub async fn new(emulator: EmulatorManager) -> Result<Self, Box<dyn std::error::Error>> {
-        let socket_path = get_socket_path();
-        
-        // Remove existing socket file if it exists
-        if socket_path.exists() {
-            std::fs::remove_file(&socket_path)?;
-        }
-        
-        let listener = UnixListener::bind(&socket_path)?;
-        info!("Daemon listening on socket: {}", socket_path.display());
-        
-        Ok(Self {
-            emulator: Arc::new(Mutex::new(emulator)),
-            listener,
-        })
+        Self::new_with_shared_state(Arc::new(Mutex::new(emulator))).await
     }
     
     pub async fn new_with_shared_state(emulator: Arc<Mutex<EmulatorManager>>) -> Result<Self, Box<dyn std::error::Error>> {
-        let socket_path = get_socket_path();
+        let state_file = emulator.lock().await.get_state_file_path().clone();
+        std::fs::create_dir_all(state_directory(&state_file))?;
+        let socket_path = get_socket_path(&state_file)?;
         
         // Remove existing socket file if it exists
         if socket_path.exists() {
@@ -45,6 +36,7 @@ impl DaemonServer {
         Ok(Self {
             emulator,
             listener,
+            socket_path,
         })
     }
     
@@ -368,9 +360,6 @@ impl DaemonServer {
 impl Drop for DaemonServer {
     fn drop(&mut self) {
         // Clean up socket file
-        let socket_path = get_socket_path();
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
-        }
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }

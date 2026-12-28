@@ -13,7 +13,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// The binary with its state file and daemon socket inside `dir`
+/// The binary with its state file and daemon sockets inside `dir`
 fn emulator(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_beacon-emulator"));
     command.current_dir(dir).env("TMPDIR", dir).env_remove("RUST_LOG");
@@ -42,8 +42,12 @@ struct Daemon {
 impl Daemon {
     /// Start a daemon on a free port and wait until it reports the port
     fn start(dir: &Path, options: &[&str]) -> Self {
+        Self::start_with_state_file(dir, "data/emulator_state.json", options)
+    }
+
+    fn start_with_state_file(dir: &Path, state_file: &str, options: &[&str]) -> Self {
         let mut process = emulator(dir)
-            .args(["--ipc-port", "0", "daemon", "--background"])
+            .args(["--state-file", state_file, "--ipc-port", "0", "daemon", "--background"])
             .args(options)
             .stdout(Stdio::piped())
             .spawn()
@@ -63,6 +67,19 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+    }
+}
+
+/// Daemons open their command socket shortly after they report the port
+fn wait_for_command_sockets(dir: &Path, count: usize) {
+    let start = std::time::Instant::now();
+    let sockets = || {
+        let entries = std::fs::read_dir(dir).unwrap();
+        entries.filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "sock")).count()
+    };
+    while sockets() < count {
+        assert!(start.elapsed() < Duration::from_secs(20), "{} of {count} command sockets", sockets());
+        std::thread::yield_now();
     }
 }
 
@@ -173,13 +190,7 @@ fn daemon_models_travel_time_and_obeys_the_client_options() {
     };
     assert!(matches!(receive(), IpcMessage::Ack));
 
-    // The daemon may still be opening its command socket
-    let socket = dir.path().join("beacon-emulator.sock");
-    let start = std::time::Instant::now();
-    while !socket.exists() {
-        assert!(start.elapsed() < Duration::from_secs(20), "no command socket");
-        std::thread::yield_now();
-    }
+    wait_for_command_sockets(dir.path(), 1);
     run(dir.path(), &["create", "--lat", "45", "--lon", "10", "--depth", "2", "--interval", "250", "--start"]);
 
     let IpcMessage::PropagatedMessage { message, arrival_time_us } = receive() else {
@@ -208,4 +219,80 @@ fn daemon_models_travel_time_and_obeys_the_client_options() {
     run(dir.path(), &["export", "--output", dir.path().join("log.json").to_str().unwrap(), "--include-messages"]);
     let log = std::fs::read_to_string(dir.path().join("log.json")).unwrap();
     assert!(log.contains("MessageTransmitted"));
+}
+
+/// Latitudes of the beacons that `list` shows
+fn listed_latitudes(output: Output) -> Vec<f64> {
+    let text = String::from_utf8(output.stdout).unwrap();
+    if text.trim() == "No beacons found." {
+        return Vec::new();
+    }
+    let beacons: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    beacons.iter().map(|beacon| beacon["position"]["latitude"].as_f64().unwrap()).collect()
+}
+
+// Regression: every daemon used the same command socket, so a second one could not start.
+#[test]
+fn daemons_with_different_state_files_run_side_by_side() {
+    let dir = TempDir::new().unwrap();
+    let _a = Daemon::start_with_state_file(dir.path(), "a.json", &[]);
+    let _b = Daemon::start_with_state_file(dir.path(), "b.json", &[]);
+    wait_for_command_sockets(dir.path(), 2);
+
+    run(dir.path(), &["--state-file", "a.json", "create", "--lat", "45", "--lon", "10"]);
+    run(dir.path(), &["--state-file", "b.json", "create", "--lat", "46", "--lon", "11"]);
+    let list = ["--quiet", "list", "--format", "json"];
+    for (state_file, latitude) in [("a.json", 45.0), ("b.json", 46.0)] {
+        let status = run(dir.path(), &["--quiet", "--state-file", state_file, "status"]);
+        assert!(String::from_utf8_lossy(&status.stdout).contains("Daemon Mode"), "{status:?}");
+        let mut arguments = vec!["--state-file", state_file];
+        arguments.extend(list);
+        assert_eq!(listed_latitudes(run(dir.path(), &arguments)), [latitude]);
+    }
+    // The default state file belongs to neither of them
+    assert!(listed_latitudes(run(dir.path(), &list)).is_empty());
+
+    // Another spelling of the path finds the same daemon
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let status = emulator(dir.path())
+        .current_dir(&elsewhere)
+        .args(["--quiet", "--state-file", "../a.json", "status"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Daemon Mode"), "{status:?}");
+
+    // One state file still has at most one daemon
+    let second = emulator(dir.path())
+        .args(["--state-file", "a.json", "--ipc-port", "0", "daemon", "--background"])
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already running"), "{second:?}");
+}
+
+// Regression: beacons that were running when the state was saved start with the state, and
+// --auto-start then reported each of them as failed.
+#[test]
+fn auto_start_reports_the_beacons_that_run() {
+    let dir = TempDir::new().unwrap();
+    run(dir.path(), &["create", "--lat", "45", "--lon", "10", "--start"]);
+    run(dir.path(), &["create", "--lat", "46", "--lon", "11"]);
+
+    let log = dir.path().join("stderr.log");
+    let mut process = emulator(dir.path())
+        .args(["--ipc-port", "0", "daemon", "--auto-start"])
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(process.stdout.take().unwrap()).lines();
+    let daemon = Daemon { process, ipc_port: 0 };
+    // The dashboard follows the messages about the start
+    let output: Vec<String> = lines.map(|line| line.unwrap()).take_while(|line| !line.contains('┌')).collect();
+    drop(daemon);
+
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(!log.contains("already running"), "{log}");
+    assert!(output.iter().any(|line| line.starts_with("Auto-started 2 beacon(s)")), "{output:?}");
 }

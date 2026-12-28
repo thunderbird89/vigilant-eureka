@@ -478,7 +478,7 @@ EXAMPLES:
     # Run daemon with custom update interval
     beacon-emulator daemon --status-interval 10
 
-    # Run daemon and start all intended-running beacons
+    # Run daemon and start all beacons
     beacon-emulator daemon --auto-start
 "#)]
     Daemon {
@@ -486,8 +486,8 @@ EXAMPLES:
         #[arg(long, default_value = "30", help = "Status update interval in seconds")]
         status_interval: u64,
         
-        /// Automatically start all beacons marked as intended-running
-        #[arg(long, help = "Auto-start all beacons marked as intended-running")]
+        /// Start all beacons, also those that were stopped when the state was saved
+        #[arg(long, help = "Start all beacons, also those that were stopped when the state was saved")]
         auto_start: bool,
         
         /// Run in background (suppress status output)

@@ -9,20 +9,19 @@ use shared_positioning::geodesy::slant_range_m;
 use shared_positioning::{GeodeticPosition, PositioningError};
 use std::collections::HashSet;
 
-/// Limits for using old data.
+/// Limits for using old data. How fast a position loses accuracy follows from
+/// `SolverConfig::max_receiver_speed_mps`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DegradationThresholds {
     /// Ignore signals that arrived longer ago than this
     pub max_observation_age_s: f64,
     /// Report the last position no longer than this after it was measured
     pub max_dead_reckoning_s: f64,
-    /// Speed the receiver cannot exceed. The last position loses accuracy at this rate.
-    pub max_speed_mps: f64,
 }
 
 impl Default for DegradationThresholds {
     fn default() -> Self {
-        Self { max_observation_age_s: 5.0, max_dead_reckoning_s: 30.0, max_speed_mps: 5.0 }
+        Self { max_observation_age_s: 5.0, max_dead_reckoning_s: 30.0 }
     }
 }
 
@@ -43,7 +42,7 @@ pub struct LastKnownPosition {
     pub latitude: f64,
     pub longitude: f64,
     pub depth_m: Option<f64>,
-    /// Time since the position was measured
+    /// Time since the arrival of the oldest signal the position was computed from
     pub age_s: f64,
     /// Accuracy of the measurement plus the distance travelled at maximum speed
     pub horizontal_accuracy_m: f64,
@@ -73,11 +72,19 @@ impl PositioningStatistics {
     }
 }
 
+/// Last measured position.
+struct LastFix {
+    fix: PositionFix,
+    /// Time of the computation, in microseconds
+    computed_us: u64,
+    /// Age of the oldest signal at that time
+    signal_age_s: f64,
+}
+
 pub struct GracefulDegradationManager {
     config: SolverConfig,
     thresholds: DegradationThresholds,
-    /// Last measured position and its time in microseconds
-    last_fix: Option<(PositionFix, u64)>,
+    last_fix: Option<LastFix>,
     statistics: PositioningStatistics,
 }
 
@@ -96,9 +103,10 @@ impl GracefulDegradationManager {
     ) -> Result<Positioning, PositioningError> {
         let result = self
             .fresh(observations)
-            .and_then(|fresh| solve(&fresh, depth, &self.config))
-            .map(|fix| {
-                self.last_fix = Some((fix.clone(), now_us));
+            .and_then(|fresh| Ok((solve(&fresh, depth, &self.config)?, fresh)))
+            .map(|(fix, fresh)| {
+                let signal_age_s = oldest_signal_s(&fix, &fresh);
+                self.last_fix = Some(LastFix { fix: fix.clone(), computed_us: now_us, signal_age_s });
                 if fix.depth_m.is_some() { Positioning::Full3D(fix) } else { Positioning::HorizontalOnly(fix) }
             })
             .or_else(|reason| self.dead_reckoning(reason, now_us).map(Positioning::DeadReckoning));
@@ -141,14 +149,16 @@ impl GracefulDegradationManager {
         reason: PositioningError,
         now_us: u64,
     ) -> Result<LastKnownPosition, PositioningError> {
-        let Some((fix, measured_us)) = &self.last_fix else { return Err(reason) };
+        let Some(LastFix { fix, computed_us, signal_age_s }) = &self.last_fix else { return Err(reason) };
         // If the clock went back, the time since the fix is unknown
-        let Some(age_us) = now_us.checked_sub(*measured_us) else { return Err(reason) };
-        let age_s = age_us as f64 / 1e6;
+        let Some(since_us) = now_us.checked_sub(*computed_us) else { return Err(reason) };
+        let since_s = since_us as f64 / 1e6;
+        let age_s = signal_age_s + since_s;
         if age_s > self.thresholds.max_dead_reckoning_s {
             return Err(reason);
         }
-        let travelled = self.thresholds.max_speed_mps * age_s;
+        // The accuracy of the fix covers the motion up to its computation
+        let travelled = self.config.max_receiver_speed_mps * since_s;
         Ok(LastKnownPosition {
             latitude: fix.latitude,
             longitude: fix.longitude,
@@ -159,6 +169,14 @@ impl GracefulDegradationManager {
             reason,
         })
     }
+}
+
+/// Age of the oldest signal in the solution, which uses the latest of each anchor.
+fn oldest_signal_s(fix: &PositionFix, observations: &[Observation]) -> f64 {
+    let latest = |id: &String| {
+        observations.iter().filter(|o| o.id == *id).map(|o| o.age_s).fold(f64::INFINITY, f64::min)
+    };
+    fix.residuals_m.iter().map(|(id, _)| latest(id)).fold(0.0, f64::max)
 }
 
 /// Position of the receiver in the demonstration.
@@ -257,7 +275,8 @@ mod tests {
     const SENSOR: Option<DepthReading> = Some(DepthReading { depth_m: 40.0, sigma_m: 0.3 });
 
     fn manager() -> GracefulDegradationManager {
-        let config = SolverConfig::with_measured_sound_speed(1500.0);
+        let config =
+            SolverConfig { max_receiver_speed_mps: 5.0, ..SolverConfig::with_measured_sound_speed(1500.0) };
         GracefulDegradationManager::new(config, DegradationThresholds::default())
     }
 
@@ -336,6 +355,32 @@ mod tests {
         }
         let error = manager.attempt_positioning(&heard()[..2], SENSOR, 31 * SECOND + 1).unwrap_err();
         assert!(matches!(error, PositioningError::InsufficientAnchors { available: 2, .. }), "{error:?}");
+    }
+
+    /// Regression: the age was counted from the computation, although the signals
+    /// had arrived long before. The receiver moves at its maximum speed.
+    #[test]
+    fn dead_reckoning_counts_from_the_oldest_signal() {
+        let config =
+            SolverConfig { max_receiver_speed_mps: 1.5, ..SolverConfig::with_measured_sound_speed(1500.0) };
+        let mut manager = GracefulDegradationManager::new(config, DegradationThresholds::default());
+        let mut observations = heard();
+        observations.iter_mut().for_each(|o| o.age_s = 4.0);
+        // An overtaken signal is not used, so its age does not matter
+        observations.push(Observation { age_s: 4.9, ..observations[0].clone() });
+        // The receiver was at DEMO_RECEIVER when the signals arrived, at 6 s
+        manager.attempt_positioning(&observations, SENSOR, 10 * SECOND).unwrap();
+        for second in [10, 11, 36] {
+            let last = last_known(manager.attempt_positioning(&[], SENSOR, second * SECOND));
+            assert!((last.age_s - (second as f64 - 6.0)).abs() < 1e-9, "{last:?}");
+            let travelled = 1.5 * last.age_s;
+            let error = travelled + horizontal_error(last.latitude, last.longitude);
+            assert!(error <= last.horizontal_accuracy_m, "{error} m off: {last:?}");
+            // Counted once: the rest is the accuracy of the ranges, about 3 m
+            assert!(last.horizontal_accuracy_m < travelled + 5.0, "{last:?}");
+        }
+        let error = manager.attempt_positioning(&[], SENSOR, 36 * SECOND + 1).unwrap_err();
+        assert!(matches!(error, PositioningError::InsufficientAnchors { available: 0, .. }), "{error:?}");
     }
 
     #[test]

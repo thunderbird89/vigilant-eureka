@@ -540,7 +540,7 @@ pub enum FleetAction {
         #[arg(short, long)]
         deployment: PathBuf,
         /// Data directory
-        #[arg(short, long, default_value = "fleet_data")]
+        #[arg(long, default_value = "fleet_data")]
         data_dir: PathBuf,
     },
     /// Show fleet summary

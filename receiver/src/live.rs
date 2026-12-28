@@ -7,10 +7,13 @@ use std::time::Duration;
 use shared_positioning::error_handling::ConfigurationImpact;
 use shared_positioning::geodesy::geodetic_to_local;
 use shared_positioning::{
-    unix_time_us, AnchorMessage, GeodeticPosition, MessageParser, PositioningError, RawMessage, TimingIssue,
+    anchor_id_from_uuid, unix_time_us, AnchorMessage, GeodeticPosition, MessageParser, PositioningError, RawMessage,
+    TimingIssue,
 };
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use uuid::Uuid;
 
+use crate::describe_single_fault;
 use crate::ipc_client::IpcServer;
 use crate::solver::{solve, DepthReading, Observation, PositionFix, SolverConfig};
 use crate::tracking::{TrackEstimate, Tracker, TrackerConfig};
@@ -22,6 +25,7 @@ const MAX_TIMESTAMP_RESOLUTION_US: u64 = 1_000;
 /// Latest signal of one beacon.
 #[derive(Debug, Clone)]
 struct Heard {
+    beacon_uuid: Option<Uuid>,
     position: GeodeticPosition,
     /// Transmission time as stated in the message
     transmitted_us: u64,
@@ -62,6 +66,21 @@ impl LiveReceiver {
                 impact: ConfigurationImpact::Critical,
             });
         }
+        // A beacon may change its format. It must not count as two anchors, which
+        // would seem to confirm each other. V1 has only the short ID, so another
+        // beacon with the same one can get lost here, which is the safe side.
+        match message.beacon_uuid {
+            Some(uuid) => {
+                self.heard.remove(&anchor_id_from_uuid(&uuid).to_string());
+            }
+            None => {
+                let is_same = |uuid| anchor_id_from_uuid(&uuid) == message.anchor_id;
+                let mut known = self.heard.values().filter(|h| self.is_current(h, received_at_us));
+                if known.any(|h| h.beacon_uuid.is_some_and(is_same)) {
+                    return Ok(false);
+                }
+            }
+        }
         let source = message.source_id();
         if let Some(known) = self.heard.get(&source) {
             if message.timestamp_us <= known.transmitted_us && self.is_current(known, received_at_us) {
@@ -92,6 +111,7 @@ impl LiveReceiver {
         self.heard.insert(
             source,
             Heard {
+                beacon_uuid: message.beacon_uuid,
                 position: message.position,
                 transmitted_us: message.timestamp_us,
                 received_us: received_at_us,
@@ -216,6 +236,8 @@ struct Session {
     receiver: LiveReceiver,
     parser: MessageParser,
     tracker: Tracker,
+    /// Limit of the solver, which applies to an extrapolated depth as well
+    max_vertical_accuracy_m: f64,
     depth: Option<DepthReading>,
     sim_position: Option<GeodeticPosition>,
     /// Something was received since the last fix
@@ -230,7 +252,8 @@ impl Session {
         Self {
             receiver: LiveReceiver::new(options.config.clone(), options.max_age),
             parser: MessageParser::new(),
-            tracker: Tracker::new(TrackerConfig::default()),
+            tracker: Tracker::new(TrackerConfig::new(options.config.max_receiver_speed_mps)),
+            max_vertical_accuracy_m: options.config.max_vertical_accuracy_m,
             depth: options.depth,
             sim_position: options.sim_position,
             news: false,
@@ -275,41 +298,68 @@ impl Session {
             eprintln!("Warning: ignoring {} beacon(s): {}", beacons.len(), beacons.join(", "));
         }
         let fix = fix?;
-        // The same signals again would tell the tracker that the receiver stopped
-        if std::mem::take(&mut self.news) {
-            match self.tracker.update(&fix, now_us) {
-                Ok(track) => println!("Track: {}", describe_track(&track)),
-                Err(error) => eprintln!("Warning: fix does not match the track: {error}"),
-            }
+        if let Some(track) = self.follow(&fix, now_us) {
+            println!("Track: {}", describe_track(&track, self.max_vertical_accuracy_m));
         }
         if let Some(truth) = &self.sim_position {
             println!("{}", describe_error(&fix, truth));
         }
         Ok(fix)
     }
+
+    /// Continue the track, unless the fix comes from the same signals as the one
+    /// before: that would tell the tracker that the receiver stopped.
+    fn follow(&mut self, fix: &PositionFix, now_us: u64) -> Option<TrackEstimate> {
+        if !std::mem::take(&mut self.news) {
+            return None;
+        }
+        self.tracker
+            .update(fix, now_us)
+            .map_err(|error| eprintln!("Warning: fix does not match the track: {error}"))
+            .ok()
+    }
 }
 
 fn summarise(fix: &PositionFix) -> String {
     let depth = fix.depth_m.map_or("not determined".to_string(), |depth| format!("{depth:.2} m"));
     format!(
-        "lat={:.7}, lon={:.7}, depth={depth}, accuracy {:.1} m horizontal, {:.1} m vertical, {} anchors",
-        fix.latitude, fix.longitude, fix.horizontal_accuracy_m, fix.vertical_accuracy_m, fix.residuals_m.len()
+        "lat={:.7}, lon={:.7}, depth={depth}, accuracy {:.1} m horizontal, {:.1} m vertical, {} anchors, \
+         if one anchor is faulty: {}",
+        fix.latitude,
+        fix.longitude,
+        fix.horizontal_accuracy_m,
+        fix.vertical_accuracy_m,
+        fix.residuals_m.len(),
+        describe_single_fault(fix)
     )
 }
 
-fn describe_track(track: &TrackEstimate) -> String {
+/// The depth is withheld if it is less certain than `max_vertical_accuracy_m`.
+fn describe_track(track: &TrackEstimate, max_vertical_accuracy_m: f64) -> String {
     let mut text = format!("lat={:.7}, lon={:.7}", track.latitude, track.longitude);
-    if let Some(depth) = track.depth_m {
-        text += &format!(", depth={depth:.2} m");
+    let vertical = track.vertical_accuracy_m.filter(|accuracy| *accuracy <= max_vertical_accuracy_m);
+    let vertical = match (track.depth_m, vertical) {
+        (Some(depth), Some(accuracy)) => {
+            let origin = if track.depth_measured { "" } else { " (extrapolated, not measured)" };
+            text += &format!(", depth={depth:.2} m{origin}");
+            Some(accuracy)
+        }
+        _ => {
+            text += ", depth=not determined";
+            None
+        }
+    };
+    text += &format!(", accuracy {:.1} m horizontal", track.horizontal_accuracy_m);
+    if let Some(accuracy) = vertical {
+        text += &format!(", {accuracy:.1} m vertical");
     }
     text += &format!(
-        ", accuracy {:.1} m, speed {:.2} m/s (east {:.2}, north {:.2}",
-        track.horizontal_accuracy_m,
+        ", speed {:.2} m/s (east {:.2}, north {:.2}",
         track.east_mps.hypot(track.north_mps),
         track.east_mps,
         track.north_mps
     );
-    if let Some(down) = track.down_mps {
+    if let Some(down) = track.down_mps.filter(|_| vertical.is_some()) {
         text += &format!(", down {down:.2}");
     }
     text.push(')');
@@ -647,14 +697,124 @@ mod tests {
         let mut receiver = new_receiver();
         (0..5).for_each(|i| assert_eq!(hear(&mut receiver, i, T0_US), Ok(true)));
         let mut fix = receiver.solve_at(T0_US + 500_000, None).unwrap();
-        let track = Tracker::new(TrackerConfig::default()).update(&fix, T0_US).unwrap();
-        assert!(describe_track(&track).contains("depth=") && describe_track(&track).contains("down"));
+        let track = Tracker::new(TrackerConfig::new(1.0)).update(&fix, T0_US).unwrap();
+        let text = describe_track(&track, 10.0);
+        assert!(text.contains("depth=6") && text.contains("down") && text.contains("m vertical"), "{text}");
+        assert!(!text.contains("extrapolated"), "{text}");
         assert!(describe_error(&fix, &TRUTH).contains("depth"));
         fix.depth_m = None;
-        let track = Tracker::new(TrackerConfig::default()).update(&fix, T0_US).unwrap();
-        assert!(!describe_track(&track).contains("depth") && !describe_track(&track).contains("down"));
+        let track = Tracker::new(TrackerConfig::new(1.0)).update(&fix, T0_US).unwrap();
+        let text = describe_track(&track, 10.0);
+        assert!(text.contains("depth=not determined"), "{text}");
+        assert!(!text.contains("down") && !text.contains("vertical"), "{text}");
         assert!(!describe_error(&fix, &TRUTH).contains("depth"));
         assert!(summarise(&fix).contains("depth=not determined"));
+        fix.single_fault_horizontal_m = 12.34;
+        assert!(summarise(&fix).ends_with("if one anchor is faulty: 12.3 m"), "{}", summarise(&fix));
+        fix.single_fault_horizontal_m = f64::INFINITY;
+        assert!(summarise(&fix).ends_with("if one anchor is faulty: cannot be determined"), "{}", summarise(&fix));
+    }
+
+    /// Regression: the track went on showing the extrapolated depth as if it were
+    /// measured, 13 m too shallow after 30 s.
+    #[test]
+    fn track_withholds_a_depth_that_is_not_measured_any_more() {
+        let mut session = Session::new(&options(IpcServer { host: String::new(), port: 0 }));
+        let mut extrapolated = 0;
+        let mut text = String::new();
+        for second in 0..30u64 {
+            // The deep beacon falls silent, and the receiver sinks at 0.5 m/s
+            let deep_is_heard = second <= 5;
+            let depth_at = |t: f64| 60.0 + 0.5 * (t - 5.0).max(0.0);
+            for index in 0..if deep_is_heard { 5 } else { 4 } {
+                let (position, sent_us) = (beacon(index), T0_US + second * 1_000_000);
+                let receiver = GeodeticPosition { depth: depth_at(second as f64), ..TRUTH };
+                let travel_us = (slant_range_m(&position, &receiver) / 1500.0 * 1e6) as u64;
+                assert_eq!(session.take_in(&message(index, 4, position, sent_us), sent_us + travel_us), None);
+            }
+            let now_us = T0_US + second * 1_000_000 + 700_000;
+            let fix = session.receiver.solve_at(now_us, None).unwrap();
+            let track = session.follow(&fix, now_us).unwrap();
+            assert_eq!(track.depth_measured, fix.depth_m.is_some());
+            text = describe_track(&track, session.max_vertical_accuracy_m);
+            assert_eq!(text.contains("extrapolated"), text.contains("depth=6") && fix.depth_m.is_none(), "{text}");
+            extrapolated += u32::from(text.contains("extrapolated"));
+            if !text.contains("not determined") {
+                let error = (number_after(&text, "depth=") - depth_at(second as f64 + 0.7)).abs();
+                let accuracy = number_after(&text, "horizontal, ");
+                assert!(error <= accuracy && accuracy <= 10.0, "{error} m off: {text}");
+            }
+        }
+        assert!(extrapolated > 0);
+        assert!(text.contains("depth=not determined") && !text.contains("down"), "{text}");
+    }
+
+    fn number_after(text: &str, label: &str) -> f64 {
+        let rest = &text[text.find(label).unwrap() + label.len()..];
+        rest.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next().unwrap().parse().unwrap()
+    }
+
+    /// Regression: the solver assumed 0.5 m/s, so a diver at 2 m/s was 6 m away
+    /// from a fix of 3.5 m accuracy.
+    #[test]
+    fn a_fast_receiver_stays_within_the_stated_accuracy() {
+        let config = SolverConfig { max_receiver_speed_mps: 2.0, ..SolverConfig::default() };
+        let options = LiveOptions { config, ..options(IpcServer { host: String::new(), port: 0 }) };
+        let mut session = Session::new(&options);
+        let mut largest_error: f64 = 0.0;
+        for round in 0..10u64 {
+            let sent_us = T0_US + round * 2_000_000;
+            let true_position = |time_us: u64| at((time_us - T0_US) as f64 / 1e6 * 2.0, 0.0, 60.0);
+            for index in 0..5 {
+                let position = beacon(index);
+                let travel_us = |receiver| (slant_range_m(&position, &receiver) / 1500.0 * 1e6) as u64;
+                // The receiver moves up to 1 m during the travel
+                let arrival_us = sent_us + travel_us(true_position(sent_us + travel_us(true_position(sent_us))));
+                assert_eq!(session.take_in(&message(index, 4, position, sent_us), arrival_us), None);
+            }
+            // Just before the next signals arrive
+            let now_us = sent_us + 2_000_000;
+            let truth = true_position(now_us);
+            let fix = session.receiver.solve_at(now_us, None).unwrap();
+            let error = horizontal_error_m(&fix, &truth);
+            assert!(error <= fix.horizontal_accuracy_m, "{error} m off: {fix:?}");
+            largest_error = largest_error.max(error);
+
+            let track = session.follow(&fix, now_us).unwrap();
+            let tracked = GeodeticPosition { latitude: track.latitude, longitude: track.longitude, ..truth };
+            let error = slant_range_m(&tracked, &truth);
+            assert!(error <= track.horizontal_accuracy_m, "{error} m off: {track:?}");
+        }
+        // The test is about the motion since the signals arrived
+        assert!(largest_error > 3.0, "{largest_error}");
+    }
+
+    /// Regression: a beacon that changed its format counted as two anchors.
+    #[test]
+    fn a_beacon_heard_in_two_formats_is_one_anchor() {
+        for versions in [[1, 4], [4, 1], [1, 3], [3, 1]] {
+            let mut receiver = new_receiver();
+            for (version, sent_us) in versions.into_iter().zip([T0_US, T0_US + 1_000_000]) {
+                for index in 0..3 {
+                    let position = beacon(index);
+                    let news = receiver
+                        .on_message(&message(index, version, position, sent_us), arrival_us(&position, sent_us));
+                    // V1 does not tell for certain which beacon it is
+                    assert_eq!(news, Ok(!(version == 1 && sent_us > T0_US)), "{versions:?}");
+                }
+            }
+            let depth = Some(DepthReading { depth_m: 60.0, sigma_m: 0.3 });
+            let fix = receiver.solve_at(T0_US + 2_000_000, depth).unwrap();
+            assert_eq!(fix.residuals_m.len(), 3, "{versions:?}: {fix:?}");
+            assert_eq!(fix.single_fault_horizontal_m, f64::INFINITY);
+        }
+
+        // V1 is used again when the other format has not been heard for long
+        let mut receiver = new_receiver();
+        let position = beacon(0);
+        hear(&mut receiver, 0, T0_US).unwrap();
+        let later = T0_US + 6_000_000;
+        assert_eq!(receiver.on_message(&message(0, 1, position, later), arrival_us(&position, later)), Ok(true));
     }
 
     #[tokio::test]

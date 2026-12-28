@@ -134,9 +134,11 @@ pub struct GeodeticPosition {
 **Algorithm:** `receiver/src/solver.rs` fits the position to the measured ranges by generalised least
 squares, with the pressure sensor as an additional measurement if there is one.
 - **Fewer than 3 anchors, or anchors on a line:** error
-- **Contradictory ranges:** a single faulty anchor is excluded if it can be identified, otherwise error
+- **Contradictory ranges:** a single faulty anchor is excluded if it can be identified without doubt and at least five others remain, otherwise error
+- **Undetected fault:** the position is computed again without each anchor in turn. The result states how far off it can be if any one anchor is faulty, with a warning if that exceeds the accuracy limit
+- **Motion:** the highest receiver speed times the age of the oldest signal is added to the stated accuracy
 - **Undetermined depth (e.g. surface buoys only):** horizontal position without a depth
-- **3 Anchors Only:** position without cross-check, with a warning
+- **3 Anchors Only:** position without cross-check, with a warning, also if there is a pressure sensor
 
 #### 4. Coordinate System Manager
 **Purpose:** Handles coordinate transformations and reference frame management

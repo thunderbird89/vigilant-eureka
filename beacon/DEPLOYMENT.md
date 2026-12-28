@@ -21,13 +21,13 @@ The deployment tools consist of:
 beacon generate-config --output beacon.toml
 
 # Validate configuration
-beacon validate-config --config beacon.toml
+beacon --config beacon.toml validate-config
 
 # Show beacon status
-beacon status --config beacon.toml --detailed
+beacon --config beacon.toml status --detailed
 
 # Run diagnostics
-beacon diagnostic --config beacon.toml --all
+beacon --config beacon.toml diagnostic --all
 ```
 
 ### Deployment Commands
@@ -78,7 +78,7 @@ beacon deploy generate-configs \
   "location": {
     "latitude": 40.7128,
     "longitude": -74.0060,
-    "altitude": 0.0
+    "depth": 0.0
   },
   "deployment_type": "Surface",
   "environmental_conditions": {
@@ -91,48 +91,95 @@ beacon deploy generate-configs \
 }
 ```
 
-`"deployment_type": {"Anchored": {"depth_m": 5.0}}` sets `hardware.transducer_depth_m` of the
-generated configurations. The beacon broadcasts this value as its depth, so correct it if the
+### Anchored Beacons
+
+For beacons anchored below the surface, use this as the `deployment_type` of the site:
+
+```json
+{"Anchored": {"depth_m": 5.0}}
+```
+
+It sets `hardware.transducer_depth_m` of the generated configurations. The beacon broadcasts this value as its depth, so correct it if the
 transducer hangs at another depth. Receivers compute wrong positions if it is wrong. For the
 other deployment types it is 0 and has to be set by hand in each configuration file.
 
 ### Configuration Template Format
 
+A template replaces the settings below and has to contain all of them. The sample holds the
+default values. A template never changes the pins or the transducer depth. The deployment type
+and the conditions at the site override some of its GPS, power and interval settings.
+
 ```json
 {
-  "transmission_interval_ms": 5000,
+  "transmission_interval_ms": 3000,
   "message_version": "V4",
   "gps_config": {
     "acquisition_timeout_s": 60,
-    "update_interval_s": 30,
+    "update_interval_s": 2,
     "min_satellite_count": 4,
-    "accuracy_threshold_m": 5.0,
-    "cold_start_timeout_s": 300
+    "accuracy_threshold_m": 3.0,
+    "cold_start_timeout_s": 120,
+    "enable_dgps": false,
+    "max_fix_age_s": 30
   },
   "power_config": {
     "low_battery_threshold_percent": 20.0,
     "critical_battery_threshold_percent": 10.0,
     "emergency_battery_threshold_percent": 5.0,
-    "power_save_mode_threshold_percent": 30.0,
+    "power_save_threshold_percent": 25.0,
     "charging_enabled": true,
-    "solar_charging_enabled": false
+    "solar_charging_enabled": false,
+    "monitoring_interval_s": 30,
+    "temperature_limits": {
+      "min_operating_c": -10.0,
+      "max_operating_c": 50.0,
+      "warning_threshold_c": 55.0,
+      "emergency_threshold_c": 65.0
+    },
+    "power_modes": {
+      "normal_transmission_multiplier": 1.0,
+      "power_save_transmission_multiplier": 2.0,
+      "emergency_transmission_multiplier": 0.5,
+      "cpu_scaling": {
+        "normal_frequency_percent": 100,
+        "power_save_frequency_percent": 60,
+        "emergency_frequency_percent": 80
+      }
+    }
   },
   "communication_config": {
-    "connection_interval_hours": 24,
-    "retry_attempts": 3,
-    "retry_backoff_ms": 5000,
-    "max_retry_interval_hours": 6,
-    "connection_timeout_s": 60,
-    "data_compression_enabled": true
+    "connection_interval_hours": 6,
+    "max_retry_attempts": 5,
+    "initial_retry_backoff_ms": 2000,
+    "max_retry_interval_hours": 4,
+    "connection_timeout_s": 120,
+    "compression_enabled": true,
+    "status_report": {
+      "include_position_history": true,
+      "max_position_history": 100,
+      "include_battery_details": true,
+      "include_transmission_stats": true,
+      "include_system_health": false
+    },
+    "endpoints": {
+      "primary_url": "https://api.example.com/beacon",
+      "backup_url": null,
+      "api_key": "your-api-key",
+      "device_token": "your-device-token"
+    }
   },
   "emergency_config": {
-    "emergency_transmission_interval_ms": 5000,
-    "emergency_power_threshold_percent": 5.0,
-    "emergency_gps_timeout_s": 300,
-    "emergency_communication_timeout_s": 1800,
-    "auto_shutdown_enabled": true,
-    "emergency_message_count": 10,
-    "shutdown_delay_s": 30
+    "emergency_mode_enabled": true,
+    "emergency_interval_ms": 1000,
+    "emergency_power_boost_percent": 150,
+    "max_emergency_duration_minutes": 30,
+    "auto_recovery_enabled": false,
+    "shutdown_conditions": {
+      "battery_shutdown_enabled": true,
+      "temperature_shutdown_enabled": true,
+      "hardware_fault_shutdown_enabled": true,
+      "shutdown_grace_period_s": 60
+    }
   }
 }
 ```

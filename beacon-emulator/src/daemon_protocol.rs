@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use shared_positioning::{BeaconMessageVersion, GeodeticPosition};
 use crate::{MovementPattern, VirtualBeaconStatus, EmulatorManagerStats, ScenarioType, ExportFormat};
@@ -106,14 +108,36 @@ pub enum DaemonResponse {
     Pong,
 }
 
-/// Get the default socket path for daemon communication
-pub fn get_socket_path() -> PathBuf {
-    std::env::temp_dir().join("beacon-emulator.sock")
+/// Command socket of the daemon that uses `state_file`.
+///
+/// It depends on the canonical path, so that each state file has at most one daemon and
+/// every spelling of the path leads to it. The state file need not exist, but its
+/// directory must.
+pub fn get_socket_path(state_file: &Path) -> io::Result<PathBuf> {
+    let canonical = match state_file.canonicalize() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let name = state_file.file_name().ok_or(e)?;
+            state_directory(state_file).canonicalize()?.join(name)
+        }
+        result => result?,
+    };
+    // The path itself can exceed the length limit of socket names (about 100 bytes)
+    let mut hasher = DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    Ok(std::env::temp_dir().join(format!("beacon-emulator-{:016x}.sock", hasher.finish())))
 }
 
-/// Check if daemon is running by trying to connect to socket
-pub async fn is_daemon_running() -> bool {
-    let socket_path = get_socket_path();
+/// Directory of the state file; "." if the path is a bare file name
+pub(crate) fn state_directory(state_file: &Path) -> &Path {
+    state_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Check if the daemon of `state_file` is running by trying to connect to its socket
+pub async fn is_daemon_running(state_file: &Path) -> bool {
+    // Without the directory of the state file there is no daemon, because that creates it
+    let Ok(socket_path) = get_socket_path(state_file) else {
+        return false;
+    };
     if !socket_path.exists() {
         return false;
     }
@@ -128,14 +152,16 @@ pub async fn is_daemon_running() -> bool {
     }
 }
 
-/// Send a command to the daemon and get response
-pub async fn send_daemon_command(command: DaemonCommand) -> Result<DaemonResponse, Box<dyn std::error::Error>> {
-    let socket_path = get_socket_path();
-    
-    if !is_daemon_running().await {
+/// Send a command to the daemon of `state_file` and get response
+pub async fn send_daemon_command(
+    state_file: &Path,
+    command: DaemonCommand,
+) -> Result<DaemonResponse, Box<dyn std::error::Error>> {
+    if !is_daemon_running(state_file).await {
         return Err("Daemon is not running. Start it with 'beacon-emulator daemon'".into());
     }
     
+    let socket_path = get_socket_path(state_file)?;
     let mut stream = tokio::net::UnixStream::connect(&socket_path).await?;
     
     // Send command
@@ -164,4 +190,36 @@ pub async fn send_daemon_command(command: DaemonCommand) -> Result<DaemonRespons
     let response: DaemonResponse = serde_json::from_str(&response_json)?;
     
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_path_identifies_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let socket = get_socket_path(&file).unwrap();
+        assert_ne!(socket, get_socket_path(&dir.path().join("other.json")).unwrap());
+
+        // The daemon creates the file after it has opened the socket
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(get_socket_path(&file).unwrap(), socket);
+
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(get_socket_path(&dir.path().join("sub/../state.json")).unwrap(), socket);
+        std::os::unix::fs::symlink(&file, dir.path().join("link.json")).unwrap();
+        assert_eq!(get_socket_path(&dir.path().join("link.json")).unwrap(), socket);
+    }
+
+    #[tokio::test]
+    async fn no_daemon_without_the_directory_of_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("missing/state.json");
+        assert_eq!(get_socket_path(&file).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!is_daemon_running(&file).await);
+        let error = send_daemon_command(&file, DaemonCommand::Ping).await.unwrap_err();
+        assert!(error.to_string().contains("Daemon is not running"), "{error}");
+    }
 }

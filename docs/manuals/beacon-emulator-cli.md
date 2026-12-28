@@ -36,7 +36,7 @@ All commands support these global options:
 
 - `--channel <name>`: Virtual communication channel name (default: "default")
 - `--log-level <level>`: Logging verbosity (trace, debug, info, warn, error)
-- `--state-file <path>`: Custom path for persistent state file
+- `--state-file <path>`: Custom path for persistent state file (default: `data/emulator_state.json` in the current directory). It also selects the daemon, see [daemon](#daemon)
 - `--ipc-port <port>`: Port for IPC server (default: 8765). With 0 the system picks a free port, which the daemon prints
 - `--quiet`: Suppress non-essential output for automation
 - `--non-interactive`: Skip all prompts, use defaults
@@ -322,13 +322,17 @@ beacon-emulator export --output full.json --all-time --include-messages
 
 Run the emulator in daemon mode to keep beacons actively transmitting.
 
+Each state file has at most one daemon. Other commands go to the daemon that uses the same state file,
+so run them in the directory of the daemon or give both the same `--state-file`. To run several
+daemons, give each its own `--state-file` and `--ipc-port`.
+
 ```bash
 beacon-emulator daemon [OPTIONS]
 ```
 
 **Options:**
 - `--status-interval <seconds>`: Status update interval (default: 30)
-- `--auto-start`: Automatically start all beacons marked as intended-running
+- `--auto-start`: Start all beacons. Those that were running when the state was saved start without it
 - `--background`: Run in background mode with minimal output
 - `--sound-speed <m/s>`: Sound speed used to model the travel time to receivers that state their position (default: 1500, range: 1400-1600)
 

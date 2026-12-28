@@ -37,10 +37,11 @@ pub struct TrackerConfig {
     pub max_gap_s: f64,
 }
 
-impl Default for TrackerConfig {
-    /// A diver or a small underwater drone.
-    fn default() -> Self {
-        Self { acceleration_sigma_mps2: 0.5, max_speed_mps: 5.0, max_gap_s: 30.0 }
+impl TrackerConfig {
+    /// A diver or a small underwater drone. The speed has no default, because it
+    /// must be the one the solver assumes.
+    pub fn new(max_speed_mps: f64) -> Self {
+        Self { acceleration_sigma_mps2: 0.5, max_speed_mps, max_gap_s: 30.0 }
     }
 }
 
@@ -52,6 +53,8 @@ pub struct TrackEstimate {
     /// Extrapolated if the latest fix has no depth; `None` if no fix had one
     /// within the maximum gap
     pub depth_m: Option<f64>,
+    /// Whether the latest fix has a depth
+    pub depth_measured: bool,
     pub east_mps: f64,
     pub north_mps: f64,
     /// Positive when descending. Known whenever `depth_m` is.
@@ -132,6 +135,23 @@ impl Axis {
 struct DepthTrack {
     axis: Axis,
     measured_us: u64,
+    /// Accuracy (95 %) at that time
+    measured_accuracy_m: f64,
+}
+
+impl DepthTrack {
+    fn new(axis: Axis, measured_us: u64) -> Self {
+        Self { measured_accuracy_m: HALF_WIDTH_95 * axis.correlated_sigma, axis, measured_us }
+    }
+
+    /// Accuracy (95 %) at `time_us`. The typical acceleration alone is too
+    /// optimistic: the receiver may have turned to full speed right after the
+    /// last measurement, while the track went on as before.
+    fn accuracy_m(&self, time_us: u64, max_speed_mps: f64) -> f64 {
+        let age_s = time_us.saturating_sub(self.measured_us) as f64 / 1e6;
+        let reachable = self.measured_accuracy_m + (max_speed_mps + self.axis.velocity.abs()) * age_s;
+        reachable.max(HALF_WIDTH_95 * self.axis.correlated_sigma)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,10 +218,7 @@ impl Track {
             time_us: fix.time_us,
             east: horizontal.clone(),
             north: horizontal,
-            depth: fix.depth.map(|(depth, sigma)| DepthTrack {
-                axis: Axis::new(depth, sigma, config),
-                measured_us: fix.time_us,
-            }),
+            depth: fix.depth.map(|(depth, sigma)| DepthTrack::new(Axis::new(depth, sigma, config), fix.time_us)),
         }
     }
 
@@ -266,14 +283,12 @@ impl Track {
         }
 
         let depth = match (depth, fix.depth) {
-            (Some(predicted), Some((measured, sigma))) => Some(DepthTrack {
-                axis: predicted.axis.correct(measured, sigma),
-                measured_us: fix.time_us,
-            }),
-            (None, Some((measured, sigma))) => Some(DepthTrack {
-                axis: Axis::new(measured, sigma, config),
-                measured_us: fix.time_us,
-            }),
+            (Some(predicted), Some((measured, sigma))) => {
+                Some(DepthTrack::new(predicted.axis.correct(measured, sigma), fix.time_us))
+            }
+            (None, Some((measured, sigma))) => {
+                Some(DepthTrack::new(Axis::new(measured, sigma, config), fix.time_us))
+            }
             (predicted, None) => predicted,
         };
         Ok(Self {
@@ -285,18 +300,19 @@ impl Track {
         })
     }
 
-    fn estimate(&self, restarted: bool) -> TrackEstimate {
+    fn estimate(&self, restarted: bool, config: &TrackerConfig) -> TrackEstimate {
         let position = self.surface();
-        let depth = self.depth.as_ref().map(|d| &d.axis);
+        let depth = self.depth.as_ref();
         TrackEstimate {
             latitude: position.latitude,
             longitude: position.longitude,
-            depth_m: depth.map(|d| d.position.max(0.0)),
+            depth_m: depth.map(|d| d.axis.position.max(0.0)),
+            depth_measured: depth.is_some_and(|d| d.measured_us == self.time_us),
             east_mps: self.east.velocity,
             north_mps: self.north.velocity,
-            down_mps: depth.map(|d| d.velocity),
+            down_mps: depth.map(|d| d.axis.velocity),
             horizontal_accuracy_m: RADIUS_95 * self.east.correlated_sigma,
-            vertical_accuracy_m: depth.map(|d| HALF_WIDTH_95 * d.correlated_sigma),
+            vertical_accuracy_m: depth.map(|d| d.accuracy_m(self.time_us, config.max_speed_mps)),
             restarted,
         }
     }
@@ -339,7 +355,7 @@ impl Tracker {
             }
         };
         self.rejections = 0;
-        let estimate = track.estimate(restarted);
+        let estimate = track.estimate(restarted, &self.config);
         self.track = Some(track);
         Ok(estimate)
     }
@@ -353,6 +369,7 @@ mod tests {
 
     const START: GeodeticPosition = GeodeticPosition { latitude: 32.12345, longitude: 45.47675, depth: 0.0 };
     const SECOND: u64 = 1_000_000;
+    const MAX_SPEED_MPS: f64 = 5.0;
 
     fn gaussian(rng: &mut StdRng) -> f64 {
         let u: f64 = 1.0 - rng.gen::<f64>();
@@ -419,7 +436,7 @@ mod tests {
     /// drift north and down as well.
     #[test]
     fn motion_along_one_axis_does_not_leak_into_the_others() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         for t in 0..60 {
             let estimate = tracker.update(&fix(1.5 * t as f64, 0.0, 20.0), t * SECOND).unwrap();
             let (east, north) = offset(&estimate, &START);
@@ -438,7 +455,7 @@ mod tests {
 
     #[test]
     fn each_axis_has_its_own_velocity() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         let mut last = None;
         for t in 0..60 {
             let s = t as f64;
@@ -457,7 +474,7 @@ mod tests {
     fn covariance_matches_independent_noise() {
         let mut rng = StdRng::seed_from_u64(1);
         let (mut normalised, mut smoothed, mut raw, mut within, mut count) = (0.0, 0.0, 0.0f64, 0, 0);
-        let config = TrackerConfig { acceleration_sigma_mps2: 0.05, ..Default::default() };
+        let config = TrackerConfig { acceleration_sigma_mps2: 0.05, ..TrackerConfig::new(MAX_SPEED_MPS) };
         for _ in 0..200 {
             let mut tracker = Tracker::new(config.clone());
             let (mut east, mut speed) = (0.0, 1.0);
@@ -497,7 +514,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(2);
         let mut within = 0;
         for _ in 0..1000 {
-            let mut tracker = Tracker::new(TrackerConfig::default());
+            let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
             let (east, north, down) = (gaussian(&mut rng), gaussian(&mut rng), gaussian(&mut rng));
             let mut last = None;
             for t in 0..30 {
@@ -514,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_jump_is_refused_and_leaves_the_track_unchanged() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         for t in 0..10 {
             tracker.update(&fix(t as f64, 0.0, 20.0), t * SECOND).unwrap();
         }
@@ -543,7 +560,7 @@ mod tests {
     /// 8.6 m for the uncertainties), but not of one that has been at rest.
     #[test]
     fn a_step_that_contradicts_the_motion_is_refused() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         for t in 0..20 {
             tracker.update(&fix(0.0, 0.0, 20.0), t * SECOND).unwrap();
         }
@@ -556,7 +573,7 @@ mod tests {
     /// The antipode has the same east and north as the start.
     #[test]
     fn the_far_side_of_the_earth_is_a_jump() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         let mut near = fix(0.0, 0.0, 20.0);
         (near.latitude, near.longitude) = (0.0, 0.0);
         tracker.update(&near, 0).unwrap();
@@ -568,7 +585,7 @@ mod tests {
     /// cannot be faster than its maximum speed.
     #[test]
     fn maximum_speed_limits_the_distance_after_a_pause() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         tracker.update(&fix(0.0, 0.0, 20.0), 0).unwrap();
         // 100 m at 5 m/s, and 8.6 m for the uncertainty of the two fixes
         assert!(is_jump(&tracker.update(&fix(112.0, 0.0, 20.0), 20 * SECOND).unwrap_err()));
@@ -577,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_wrong_start_does_not_lock_the_receiver_out() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         tracker.update(&fix(5000.0, 0.0, 20.0), 0).unwrap();
         for t in 1..5 {
             assert!(is_jump(&tracker.update(&fix(0.0, 0.0, 20.0), t * SECOND).unwrap_err()));
@@ -590,7 +607,7 @@ mod tests {
 
     #[test]
     fn a_long_gap_starts_a_new_track() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         tracker.update(&fix(0.0, 0.0, 20.0), 0).unwrap();
         assert!(!tracker.update(&fix(1.0, 0.0, 20.0), 30 * SECOND).unwrap().restarted);
         let estimate = tracker.update(&fix(900.0, 0.0, 20.0), 60 * SECOND + 1).unwrap();
@@ -601,7 +618,7 @@ mod tests {
 
     #[test]
     fn out_of_order_fixes_are_refused() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         tracker.update(&fix(0.0, 0.0, 20.0), 10 * SECOND).unwrap();
         let before = tracker.track.clone();
         for (time_us, offset_ms) in [(10 * SECOND, 0), (7 * SECOND, -3000), (0, -10_000)] {
@@ -619,7 +636,7 @@ mod tests {
     /// One fix with a time far in the future must not block all later ones.
     #[test]
     fn recovers_from_a_wrong_time() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         tracker.update(&fix(0.0, 0.0, 20.0), u64::MAX).unwrap();
         for t in 1..5 {
             assert!(is_out_of_order(&tracker.update(&fix(0.0, 0.0, 20.0), t * SECOND).unwrap_err()));
@@ -630,7 +647,7 @@ mod tests {
 
     #[test]
     fn a_fix_without_depth_updates_only_the_horizontal_position() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         let shallow = |t: f64| fix_from(&START, t, 0.0, None);
         let estimate = tracker.update(&shallow(0.0), 0).unwrap();
         assert_eq!((estimate.depth_m, estimate.down_mps, estimate.vertical_accuracy_m), (None, None, None));
@@ -643,6 +660,7 @@ mod tests {
             let estimate = tracker.update(&shallow(t as f64), t * SECOND).unwrap();
             assert!((offset(&estimate, &START).0 - t as f64).abs() < 0.1, "{estimate:?}");
             // Extrapolated, and less certain every time
+            assert!(!estimate.depth_measured, "{estimate:?}");
             assert!((estimate.depth_m.unwrap() - 20.0).abs() < 1e-6, "{estimate:?}");
             assert!(estimate.vertical_accuracy_m.unwrap() > accuracy, "{estimate:?}");
             accuracy = estimate.vertical_accuracy_m.unwrap();
@@ -653,9 +671,26 @@ mod tests {
         assert_eq!(estimate.depth_m, Some(300.0));
     }
 
+    /// The receiver hovers, then sinks at its maximum speed as soon as the depth is
+    /// not measured any more: the worst case for an extrapolation.
+    #[test]
+    fn accuracy_of_an_extrapolated_depth_covers_the_maximum_speed() {
+        let mut tracker = Tracker::new(TrackerConfig::new(2.0));
+        for t in 0..30 {
+            assert!(tracker.update(&fix(0.0, 0.0, 20.0), t * SECOND).unwrap().depth_measured);
+        }
+        for t in 1..=20 {
+            let estimate = tracker.update(&fix_from(&START, 0.0, 0.0, None), (29 + t) * SECOND).unwrap();
+            let error = (estimate.depth_m.unwrap() - 20.0 - 2.0 * t as f64).abs();
+            assert!(!estimate.depth_measured);
+            assert!(error <= estimate.vertical_accuracy_m.unwrap(), "{t}: {error} m off, {estimate:?}");
+        }
+        assert!(tracker.update(&fix(0.0, 0.0, 60.0), 50 * SECOND).unwrap().depth_measured);
+    }
+
     #[test]
     fn extrapolated_depth_stays_below_the_surface() {
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         for t in 0..10 {
             tracker.update(&fix(0.0, 0.0, 10.0 - t as f64), t * SECOND).unwrap();
         }
@@ -666,7 +701,7 @@ mod tests {
     #[test]
     fn tracks_across_the_antimeridian() {
         let origin = GeodeticPosition { latitude: -17.0, longitude: 179.9999, depth: 0.0 };
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         let mut last = None;
         for t in 0..40 {
             last = Some(tracker.update(&fix_from(&origin, t as f64, 0.0, Some(20.0)), t * SECOND).unwrap());
@@ -688,7 +723,7 @@ mod tests {
             ("depth_m", PositionFix { depth_m: Some(-1.0), ..good.clone() }),
             ("vertical_accuracy_m", PositionFix { vertical_accuracy_m: -1.0, ..good.clone() }),
         ];
-        let mut tracker = Tracker::new(TrackerConfig::default());
+        let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
         for (name, fix) in bad {
             match tracker.update(&fix, 0).unwrap_err() {
                 PositioningError::PositionValidationError {
@@ -720,7 +755,7 @@ mod tests {
             ),
         ) {
             let origin = GeodeticPosition { latitude: lat, longitude: lon, depth: 0.0 };
-            let mut tracker = Tracker::new(TrackerConfig::default());
+            let mut tracker = Tracker::new(TrackerConfig::new(MAX_SPEED_MPS));
             for (east, north, depth, accuracy, time_us) in steps {
                 let mut fix = fix_from(&origin, east, north, depth);
                 fix.horizontal_accuracy_m = accuracy;

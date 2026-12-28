@@ -10,7 +10,7 @@ use beacon_emulator::{
 use clap::Parser;
 use shared_positioning::{BeaconMessageVersion, GeodeticPosition};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tokio::time::sleep;
 use tracing::{info, error, warn, debug};
@@ -52,12 +52,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Starting beacon emulator on channel: {}", cli.channel);
     
     // Check if this is a daemon command or if daemon is running
-    let daemon_running = is_daemon_running().await;
+    let state_file = cli.state_file.clone().unwrap_or_else(EmulatorManager::get_default_state_file_path);
+    let daemon_running = is_daemon_running(&state_file).await;
     
     match &cli.command {
         EmulatorCommand::Daemon { .. } => {
             if daemon_running {
-                eprintln!("Daemon is already running. Stop it first or use a different state file.");
+                eprintln!("Daemon is already running. Stop it first or use a different --state-file.");
                 std::process::exit(1);
             }
             
@@ -87,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // For non-daemon commands, check if daemon is running
             if daemon_running {
                 // Send command to daemon
-                match execute_daemon_client_command(cli.command).await {
+                match execute_daemon_client_command(&state_file, cli.command).await {
                     Ok(()) => {
                         debug!("Command sent to daemon successfully");
                     }
@@ -1048,7 +1049,10 @@ async fn execute_generate_scenario_command(
     Ok(())
 }
 
-async fn execute_daemon_client_command(command: EmulatorCommand) -> Result<(), Box<dyn std::error::Error>> {
+async fn execute_daemon_client_command(
+    state_file: &Path,
+    command: EmulatorCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (list_detailed, list_format) = match &command {
         EmulatorCommand::List { detailed, format, .. } => (*detailed, format.clone()),
         _ => (false, ListFormat::Table),
@@ -1126,7 +1130,7 @@ async fn execute_daemon_client_command(command: EmulatorCommand) -> Result<(), B
         }
     };
     
-    let response = send_daemon_command(daemon_command).await?;
+    let response = send_daemon_command(state_file, daemon_command).await?;
     
     match response {
         DaemonResponse::Success { message } => {
@@ -1209,9 +1213,11 @@ async fn execute_daemon_command(
     
     // Auto-start beacons if requested
     if auto_start {
-        let started = emulator.start_all_beacons().await?;
-        if !background && !started.is_empty() {
-            println!("Auto-started {} beacon(s): {:?}", started.len(), started);
+        emulator.start_all_beacons().await?;
+        // Those that ran when the state was saved have started with it
+        let running: Vec<Uuid> = emulator.list_beacons().iter().filter(|b| b.is_running).map(|b| b.id).collect();
+        if !background && !running.is_empty() {
+            println!("Auto-started {} beacon(s): {:?}", running.len(), running);
         }
     }
     
@@ -1292,7 +1298,9 @@ async fn display_live_dashboard(emulator_arc: &std::sync::Arc<tokio::sync::Mutex
     let stats = emulator.get_manager_stats().await;
     let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
     println!("│ Status: RUNNING │ Time: {} │ Channel: {} │", timestamp, stats.current_channel);
-    println!("│ Socket: {} │", beacon_emulator::daemon_protocol::get_socket_path().display());
+    if let Ok(socket) = beacon_emulator::daemon_protocol::get_socket_path(emulator.get_state_file_path()) {
+        println!("│ Socket: {} │", socket.display());
+    }
     println!("├─────────────────────────────────────────────────────────────────────────────────┤");
     
     // Summary stats

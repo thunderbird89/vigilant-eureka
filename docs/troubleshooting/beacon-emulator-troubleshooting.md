@@ -512,7 +512,8 @@ cargo run -p receiver -- virtual --sim-position 32.0002,45.0002,30 --depth 30
 
 The message names the reason. The usual ones are a missing `--sim-position` (the emulator then does not
 model travel time, and the ranges are inconsistent), a `--sound-speed` that differs from the one of the
-daemon, beacons on a line, and V2 beacons. See the
+daemon, missing `--depth` and `--sound-speed` away from the centre of the beacons (`Position too
+uncertain to report`), beacons on a line, and V2 beacons. See the
 [table of messages](../virtual-receiver-integration.md#troubleshooting).
 
 ### Message Format Incompatibility
@@ -627,13 +628,13 @@ Start with 10-20 beacons and monitor performance.
 
 ### Q: Can I run multiple emulator instances?
 
-**A:** Yes, use different channels and ports:
+**A:** Yes, use different state files and ports. Give the commands for an instance the same `--state-file`:
 ```bash
 # Instance 1
-beacon-emulator --channel test1 --ipc-port 8765 daemon &
+beacon-emulator --channel test1 --state-file test1.json --ipc-port 8765 daemon &
 
 # Instance 2  
-beacon-emulator --channel test2 --ipc-port 8766 daemon &
+beacon-emulator --channel test2 --state-file test2.json --ipc-port 8766 daemon &
 ```
 
 ### Q: How do I backup my beacon configurations?

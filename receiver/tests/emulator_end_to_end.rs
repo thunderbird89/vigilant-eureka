@@ -89,8 +89,13 @@ async fn surface_buoys_alone_do_not_give_a_depth() {
     let output = receive(&SURFACE, BeaconMessageVersion::V4, &["--sim-position", SIM_POSITION]).await;
     for fix in assert_positions_are_right(&output) {
         assert!(fix.contains("depth=not determined"), "{fix}");
+        assert!(fix.contains("if one anchor is faulty: "), "{fix}");
     }
     assert!(String::from_utf8_lossy(&output.stderr).contains("use a depth sensor"), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let tracks: Vec<&str> = text.lines().filter(|line| line.contains("Track: ")).collect();
+    assert!(!tracks.is_empty(), "{text}");
+    assert!(tracks.iter().all(|track| track.contains("depth=not determined") && !track.contains("down")), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

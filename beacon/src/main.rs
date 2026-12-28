@@ -227,3 +227,15 @@ async fn run_control_loop(controller: &RwLock<ConcreteBeaconController>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    // Regression: `deploy fleet add-beacons` used -d for two options and panicked.
+    #[test]
+    fn command_line_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+}

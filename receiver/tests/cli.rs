@@ -18,14 +18,20 @@ fn run(arguments: &[&str]) -> Output {
 
 /// Run the `json` command on anchors that a receiver at TRUTH hears.
 fn run_json(anchors: &[(f64, f64, f64)]) -> Output {
+    run_json_with_late_signal(anchors, 0)
+}
+
+/// Likewise, but the signal of the first anchor arrives `late_ms` late.
+fn run_json_with_late_signal(anchors: &[(f64, f64, f64)], late_ms: u64) -> Output {
     let anchors: Vec<_> = anchors
         .iter()
         .enumerate()
         .map(|(i, &(latitude, longitude, depth))| {
             let travel_ms = slant_range_m(&GeodeticPosition { latitude, longitude, depth }, &TRUTH) / 1.5;
+            let late_ms = if i == 0 { late_ms } else { 0 };
             serde_json::json!({
                 "id": i.to_string(),
-                "timestamp": RECEIVER_TIME_MS - travel_ms.round() as u64,
+                "timestamp": RECEIVER_TIME_MS - travel_ms.round() as u64 - late_ms,
                 "position": { "lat": latitude, "long": longitude, "depth": depth },
             })
         })
@@ -90,6 +96,34 @@ fn json_does_not_invent_a_depth() {
     assert!(text.contains("Depth: not determined"), "{text}");
 }
 
+/// The sample layout and one more anchor. A signal 100 ms late is 150 m too long.
+#[test]
+fn json_excludes_a_faulty_anchor_only_if_enough_others_confirm_it() {
+    let anchors = [
+        (32.1205, 45.4735, 0.0),
+        (32.1210, 45.4830, 5.0),
+        (32.1280, 45.4825, 0.0),
+        (32.1275, 45.4730, 5.0),
+        (32.1243, 45.4786, 150.0),
+        (32.1200, 45.4780, 80.0),
+    ];
+    let text = stdout(&run_json_with_late_signal(&anchors, 100));
+    assert_finds_the_truth(&text);
+    assert!(text.contains("Excluded anchors: 0"), "{text}");
+    assert_fails(&run_json_with_late_signal(&anchors[..5], 100), "inconsistent");
+}
+
+#[test]
+fn json_states_the_effect_of_a_faulty_anchor() {
+    let four = [(32.1205, 45.4735, 0.0), (32.1210, 45.4830, 5.0), (32.1280, 45.4825, 0.0), (32.1275, 45.4730, 5.0)];
+    let label = "if one anchor is faulty: ";
+    let text = stdout(&run_json(&four));
+    assert!(number_after(&text, label) > number_after(&text, "horizontal "), "{text}");
+    // Three anchors cannot check each other
+    let text = stdout(&run_json(&four[..3]));
+    assert!(text.contains(&format!("{label}cannot be determined")), "{text}");
+}
+
 #[test]
 fn json_refuses_collinear_anchors() {
     let output =
@@ -127,6 +161,7 @@ fn json_reports_unusable_files_and_settings() {
     let time = RECEIVER_TIME_MS.to_string();
     assert_fails(&run(&["json", sample, &time, "--sound-speed", "340"]), "sound_speed_mps");
     assert_fails(&run(&["json", sample, &time, "--depth", "-3"]), "depth_m");
+    assert_fails(&run(&["json", sample, &time, "--max-speed", "NaN"]), "max_receiver_speed_mps");
 }
 
 #[test]

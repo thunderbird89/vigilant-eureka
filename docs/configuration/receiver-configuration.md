@@ -32,8 +32,12 @@ command lines exit with code 2.
 | `--sound-speed-sigma <M/S>` | 2 with `--sound-speed`, else 20 | Standard deviation of the sound speed |
 | `--anchor-sigma <M>` | 1 | Standard deviation of the anchor positions |
 | `--clock-sigma-ms <MS>` | 1 | Standard deviation of the offset between receiver and beacon clocks |
+| `--max-speed <M/S>` | 1 | Highest speed of the receiver, currents included |
 
 The stated accuracy is only as good as these values. Do not state smaller errors than you have.
+
+`virtual` also has `--max-age <S>` (default 7): beacons last heard longer ago are ignored. See its
+[options](../virtual-receiver-integration.md#options).
 
 ## What the accuracy depends on
 
@@ -44,13 +48,44 @@ The stated accuracy is only as good as these values. Do not state smaller errors
 - **Use a pressure sensor (`--depth`) and a measured sound speed (`--sound-speed`).** With surface
   buoys the depth is very sensitive to the sound speed: a wrong sound speed looks exactly like
   another depth. About 570 m from the buoys and 60 m deep, 10 m/s of error (0.7 %) shift the depth by
-  more than 30 m. The horizontal position is hardly affected. Without a sensor the receiver reports
-  `Depth: not determined` with the possible range, unless a submerged beacon settles it.
-- **Three anchors cannot be cross-checked.** They are enough for a position, but a wrong signal
-  then goes unnoticed: the stated accuracy stays small although the position is wrong. The warning
-  `No redundant measurement` says so. **A depth sensor does not change this, but the warning is then
-  missing:** in a test, a signal delayed by 30 ms moved the position by 28 m at a stated accuracy of
-  3.3 m. Use at least four anchors to detect a fault, and five to have the faulty one excluded.
+  more than 30 m. Unless a submerged beacon settles the depth, a receiver without a sensor
+  reports `Depth: not determined` and prints the possible range.
+- **Without both options the receiver often refuses to give a position at all**, unless it is near the
+  centre of the buoys. Anywhere else, an uncertain depth and sound speed also shift the horizontal
+  position. Four buoys at the corners of a 1 km square and a receiver at 60 m depth give, with times
+  rounded to 1 ms:
+
+  | Receiver, metres from a corner | Neither option | `--sound-speed 1500` | `--depth 60` |
+  |---|---|---|---|
+  | 500, 500 (centre) | 2.1 m | 2.0 m | 2.0 m |
+  | 400, 300 | refused (10.6 m) | 2.9 m | 2.5 m |
+  | 100, 100 | refused (30.7 m) | 5.1 m | 4.1 m |
+
+  The refusal reads `Position too uncertain to report: 10.6 m horizontally (95%), limit 10.0 m, ...`
+  or, if two separate places fit, `Ambiguous position: solutions ... m apart horizontally fit the
+  ranges.` Pass `--depth`, `--sound-speed` or, best, both.
+- **The stated accuracy assumes that no beacon is faulty.** A faulty one sends a wrong position or
+  time, or its signal arrives late over a detour. The line `Horizontal accuracy if one anchor is
+  faulty` states the radius that still holds if any **one** anchor is wrong by any amount. It does not
+  cover two faulty anchors. Take these warnings seriously:
+
+  | Warning | Meaning |
+  |---|---|
+  | `Not cross-checked: a faulty anchor would go unnoticed` | Without one of the anchors, the others give no position. Always so with three |
+  | `Weak cross-check: with one faulty anchor the position can be 32 m off` | The others give a position, but it allows an error above the limit of 10 m |
+  | `Weak cross-check: with one faulty anchor the depth can be ... m off` | The same for the depth |
+
+  A depth sensor does not replace an anchor: with three anchors and a sensor, one signal delayed by
+  30 ms moved the position by 48 m at a stated accuracy of 3.8 m, with the first of these warnings.
+- **Use at least four anchors, better six.** With four or five a fault is usually noticed, but nothing is
+  excluded: the receiver gives no position and prints `Anchor ranges are inconsistent`, with
+  the suspects if there are any. A faulty anchor is excluded only if it can be identified without doubt
+  and at least five others remain, so it takes six. The warning is then `Ignored faulty anchor`.
+- **Motion adds to the stated accuracy**: `--max-speed` times the age of the oldest signal used. At
+  the default 1 m/s, a signal 5 s old adds 5 m. Set `--max-speed` to the highest speed the receiver can
+  reach with the current, because the position is otherwise further off than stated. If
+  positions are refused for it, let the beacons transmit more often or lower `--max-age`; do not
+  understate the speed. The `json` command assumes that all signals have just arrived.
 - **The anchors must surround the receiver.** Anchors on a line are refused, because both sides of
   the line fit equally well.
 - **The beacons must transmit V4** (or V1 or V3, which add up to 1 ms). V2 states the time in whole
@@ -388,7 +423,7 @@ let anchors = [
 
 - **Maximum anchor age**: Keep under 5 seconds for real-time applications
 - **Position timeout**: Balance accuracy vs. responsiveness
-- **Minimum anchors**: 3 give a position, 4 or more allow faults to be detected
+- **Minimum anchors**: 3 give a position, 4 or more allow faults to be detected, 6 or more allow the faulty anchor to be excluded
 
 ## Best Practices
 
@@ -405,8 +440,8 @@ let anchors = [
 
 ### Common Configuration Issues
 
-1. **No Position Fix**: The error names the reason: too few anchors, anchors on a line, or ranges that contradict each other (check the clocks, the sound speed and the anchor positions)
+1. **No Position Fix**: The error names the reason: too few anchors, anchors on a line, a position that is too uncertain or ambiguous (pass `--depth` and `--sound-speed`), or ranges that contradict each other (check the clocks, the sound speed and the anchor positions). See the [table of messages](../virtual-receiver-integration.md#troubleshooting)
 2. **Poor Accuracy**: Verify clock synchronisation, sound speed and anchor positions
 3. **No Depth**: Pass the reading of a pressure sensor with `--depth`
-4. **Stale Data**: Shorten the transmission interval of the beacons, or raise `--max-age`
+4. **Stale Data**: Shorten the transmission interval of the beacons. A higher `--max-age` keeps more beacons, but the motion since the oldest signal is added to the stated accuracy
 5. **Memory Issues**: Reduce anchor count or optimize data structures

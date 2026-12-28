@@ -141,7 +141,7 @@ fn collinear_anchors_are_refused() {
     let bent = [(0., 0., 0.), (300., 30., 0.), (600., -30., 0.), (900., 0., 0.)];
     let error = solve(&hear(&bent, &truth, 1500.0), None, &SolverConfig::default()).unwrap_err();
     assert!(
-matches!(error, PositioningError::AccuracyInsufficient { horizontal_accuracy_m, .. } if horizontal_accuracy_m > 10.0),
+        matches!(error, PositioningError::AmbiguousPosition { horizontal_separation_m, .. } if horizontal_separation_m > 10.0),
         "{error:?}"
     );
 }
@@ -553,7 +553,9 @@ fn motion_since_the_signals_is_part_of_the_accuracy() {
         observation.age_s = 4.0;
     }
     let fix = solve(&heard, reading, &config).unwrap();
-    assert!((fix.horizontal_accuracy_m - fresh.horizontal_accuracy_m - 8.0).abs() < 1e-6, "{fix:?}");
+    // 2 m/s for 4 s. The depth reading helps a little less, as it is newer.
+    let increase = fix.horizontal_accuracy_m - fresh.horizontal_accuracy_m;
+    assert!((8.0..8.5).contains(&increase), "{increase} {fix:?}");
     let now = at(408.0, 300.0, 60.0);
     assert!(horizontal_error(&fix, &now) <= fix.horizontal_accuracy_m, "{fix:?}");
 }
@@ -611,7 +613,8 @@ fn every_plausible_minimum_is_found() {
         }
         compared += 1;
         let best = reference.iter().map(|m| m.cost).fold(minima[0].cost, f64::min);
-        for other in reference.iter().filter(|m| m.cost < best + CHI2_99_3DOF) {
+        let within = |m: &&Minimum| m.cost < best + if m.saddle { CHI2_95_2DOF } else { CHI2_99_3DOF };
+        for other in reference.iter().filter(within) {
             if minima.iter().all(|m| (m.state - other.state).norm() > 0.5) {
                 missed += 1;
                 println!("missed {:?}, found {:?}, anchors {anchors:?} sensor {}", other, minima, reading.is_some());
@@ -681,4 +684,113 @@ fn many_anchors_are_solved_in_time() {
     let fix = solve(&hear(&anchors, &truth, 1500.0), None, &precise()).unwrap();
     println!("20 anchors: {:?}", start.elapsed());
     assert!(horizontal_error(&fix, &truth) < 0.05, "{fix:?}");
+}
+
+/// Share of fixes outside the stated horizontal and vertical accuracy, in percent,
+/// and the number of fixes.
+fn misses(anchors: &[(f64, f64, f64)], truth: &GeodeticPosition, config: &SolverConfig, trials: u32) -> (f64, f64, u32) {
+    let mut rng = StdRng::seed_from_u64(5);
+    let (mut fixes, mut horizontal, mut vertical) = (0, 0, 0);
+    for _ in 0..trials {
+        let heard = noisy(&mut rng, anchors, truth, config);
+        let Ok(fix) = solve(&heard, None, config) else { continue };
+        fixes += 1;
+        horizontal += u32::from(horizontal_error(&fix, truth) > fix.horizontal_accuracy_m);
+        vertical += u32::from(fix.depth_m.is_some_and(|d| (d - truth.depth).abs() > fix.vertical_accuracy_m));
+    }
+    let percent = |count: u32| 100.0 * count as f64 / fixes.max(1) as f64;
+    println!("{anchors:?}: {fixes} fixes, {:.1} % horizontal, {:.1} % vertical", percent(horizontal), percent(vertical));
+    (percent(horizontal), percent(vertical), fixes)
+}
+
+/// Small layouts where the spread is far from an ellipse. Up to half of the fixes
+/// used to be outside the stated accuracy.
+#[test]
+fn stated_accuracy_holds_in_awkward_small_layouts() {
+    let measured = SolverConfig::with_measured_sound_speed(1500.0);
+    let instruments = |anchor_sigma_m, clock_sigma_s| SolverConfig { anchor_sigma_m, clock_sigma_s, ..measured.clone() };
+    type Case<'a> = (&'a [(f64, f64, f64)], (f64, f64, f64), SolverConfig);
+    let cases: [Case; 6] = [
+        // Nearly on a line: the mirrored position is behind a saddle on the surface
+        (&[(6.10, 8.16, 0.), (-3.73, -7.24, 0.), (-14.65, -21.69, 0.)], (-3.64, 9.49, 3.64), instruments(0.4, 0.0004)),
+        (&[(-6.42, -1.65, 0.), (17.07, -0.72, 0.), (-5.43, -1.8, 0.)], (23.19, 2.4, 8.0), instruments(0.3, 0.0003)),
+        // At the surface, which is the end of the depth interval
+        (&[(49., -6., 3.), (32., -74., 4.), (-84., -9., 27.), (88., 71., 5.)], (-93., -55., 0.0), measured.clone()),
+        (&[(35., 0., 23.), (35., 35., 9.), (-18., -1., 18.)], (-45., 37., 0.0), measured.clone()),
+        (&[(53., -68., 21.), (-36., 57., 13.), (96., 57., 15.), (51., 82., 27.)], (-33., 55., 28.0), SolverConfig::default()),
+        (&[(8., 17., 0.), (9., 9., 0.), (-37., -34., 0.)], (-33., -40., 3.0), SolverConfig::default()),
+    ];
+    let trials = std::env::var("SOLVER_TRIALS").map_or(150, |n| n.parse().unwrap());
+    for (anchors, (east, north, depth), config) in cases {
+        // 5 % plus three standard deviations of a binomial
+        let limit = |fixes: u32| 5.0 + 300.0 * (0.05f64 * 0.95 / fixes.max(1) as f64).sqrt();
+        let truth = at(east, north, depth);
+        let (horizontal, _, fixes) = misses(anchors, &truth, &config, trials);
+        assert!(horizontal <= limit(fixes), "{anchors:?}: {horizontal} of {fixes}");
+        // Without the acceptance limits, which favour data that looks better than it is
+        let open = SolverConfig { max_horizontal_accuracy_m: 1e4, max_vertical_accuracy_m: 1e4, ..config };
+        let (horizontal, vertical, fixes) = misses(anchors, &truth, &open, trials);
+        assert!(horizontal <= limit(fixes) && vertical <= limit(fixes), "{anchors:?}: {horizontal} {vertical} of {fixes}");
+    }
+}
+
+/// The depth reading is current, the signals can be seconds old. A descending
+/// receiver used to be refused as inconsistent.
+#[test]
+fn depth_reading_is_newer_than_the_signals() {
+    let deep = [(0., 0., 0.), (1000., 0., 0.), (1000., 1000., 0.), (0., 1000., 0.), (500., 500., 300.)];
+    let config = SolverConfig { clock_sigma_s: 0.0001, anchor_sigma_m: 0.3, ..SolverConfig::with_measured_sound_speed(1500.0) };
+    let mut heard = hear(&deep, &at(400.0, 300.0, 60.0), 1500.0);
+    for observation in &mut heard {
+        observation.age_s = 5.0;
+    }
+    // 1 m/s down for 5 s
+    let reading = DepthReading { depth_m: 65.0, sigma_m: 0.3 };
+    let fix = solve(&heard, Some(reading), &config).unwrap();
+    assert_eq!(fix.depth_m, Some(65.0));
+    assert!(fix.vertical_accuracy_m < 0.6, "{fix:?}");
+    // The same difference in fresh data is a contradiction
+    for observation in &mut heard {
+        observation.age_s = 0.0;
+    }
+    let error = solve(&heard, Some(reading), &config).unwrap_err();
+    assert!(matches!(error, PositioningError::InconsistentMeasurements { .. }), "{error:?}");
+}
+
+/// Buoys 1 and 5 are neighbours. If one of them is late, the rest agree without
+/// either, so the faulty one is not known.
+#[test]
+fn anchor_is_only_excluded_if_it_is_the_only_suspect() {
+    let anchors = [(540., 90., 0.), (-420., -500., 0.), (360., -370., 0.), (270., -420., 0.), (540., 70., 0.), (110., -390., 0.)];
+    let config = SolverConfig::with_measured_sound_speed(1500.0);
+    let mut heard = hear(&anchors, &at(370.0, 420.0, 40.0), 1500.0);
+    heard[0].travel_time_s += 0.05;
+    match solve(&heard, None, &config).unwrap_err() {
+        PositioningError::InconsistentMeasurements { suspect_anchors, .. } => assert_eq!(suspect_anchors, ["1", "5"]),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The set as a whole passes the consistency test, but fits much better without
+/// anchor 1, which would move the position by more than the limit.
+#[test]
+fn suspect_measurement_that_matters_is_refused() {
+    let anchors = [(-480., 230., 0.), (220., 250., 0.), (590., 350., 0.), (200., 240., 0.), (110., -490., 0.), (-120., -390., 0.)];
+    let config = SolverConfig::with_measured_sound_speed(1500.0);
+    let truth = at(30.0, 220.0, 40.0);
+    let mut heard = hear(&anchors, &truth, 1500.0);
+    heard[0].travel_time_s += 0.01;
+    match solve(&heard, None, &config).unwrap_err() {
+        PositioningError::InconsistentMeasurements { limit, suspect_anchors, .. } => {
+            assert_eq!(limit, CHI2_99_1DOF);
+            assert_eq!(suspect_anchors, ["1"]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // If it matters less than the limit, the accuracy says so and the anchor is named
+    let lenient = SolverConfig { max_horizontal_accuracy_m: 100.0, ..config };
+    let fix = solve(&heard, None, &lenient).unwrap();
+    assert!(horizontal_error(&fix, &truth) <= fix.horizontal_accuracy_m, "{fix:?}");
+    assert!(fix.warnings.iter().any(|w| w == "Disagrees with the other measurements, accuracy reduced: 1"), "{fix:?}");
 }

@@ -93,7 +93,7 @@ This tutorial demonstrates a complete testing workflow from setup to cleanup.
 
 2. **Create a test scenario:**
    ```bash
-   beacon-emulator scenario triangle --spacing 100 --center 32.0,45.0,10.0
+   beacon-emulator scenario triangle --count 3 --spacing 100 --center 32.0,45.0,10.0
    ```
    
    This creates 3 beacons in a triangular arrangement with 100m spacing.
@@ -165,7 +165,7 @@ This tutorial tests positioning accuracy using precisely positioned beacons.
 
 ### Scenario Setup
 
-We'll create a square formation with known positions to test trilateration accuracy.
+We'll create a square formation with known positions to test positioning accuracy.
 
 1. **Create precision test beacons:**
    ```bash
@@ -199,11 +199,14 @@ We'll create a square formation with known positions to test trilateration accur
 
 1. **Start virtual receiver:**
    ```bash
-   cd receiver
-   cargo run -- virtual --channel default --update-interval 1
+   cargo run -p receiver -- virtual --sim-position 32.0003,45.0008,40 --depth 40.2 --sound-speed 1500
    ```
    
-   The receiver will calculate positions using the 4 beacon signals.
+   `--sim-position` is the true position of the simulated receiver. The emulator needs it to model the
+   travel time of the signals; without it the receiver does not start. `--depth` is the reading of the
+   pressure sensor. The beacons are all at the same depth, so without it the receiver reports
+   `Depth: not determined` or, away from the centre of the beacons and without `--sound-speed`, no
+   position at all.
 
 2. **Monitor both systems:**
    ```bash
@@ -230,7 +233,8 @@ The exported data contains:
 - Message sequence numbers
 - Signal quality indicators
 
-Compare receiver-calculated positions with known beacon positions to evaluate accuracy.
+The receiver prints the distance between each computed position and the true one as
+`Error against --sim-position`. It must stay within the stated accuracy.
 
 ## Movement Pattern Testing
 
@@ -395,8 +399,8 @@ This tutorial demonstrates end-to-end testing with virtual receivers.
 
 2. **Start virtual receiver:**
    ```bash
-   cd receiver
-   cargo run -- virtual --channel default --id 1 --update-interval 2 &
+   cargo run -p receiver -- virtual --sim-position 32.0002,45.0002,30 --depth 30 --update-interval 2 \
+       > receiver_output.log 2>&1 &
    ```
 
 3. **Monitor both systems:**
@@ -405,7 +409,7 @@ This tutorial demonstrates end-to-end testing with virtual receivers.
    beacon-emulator monitor --compact
    
    # Terminal 2: Check receiver logs for positioning results
-   tail -f receiver_output.log  # If logging to file
+   tail -f receiver_output.log
    ```
 
 ### Multiple Receiver Test
@@ -413,10 +417,9 @@ This tutorial demonstrates end-to-end testing with virtual receivers.
 1. **Start multiple virtual receivers:**
    ```bash
    # Start 3 receivers on same channel
-   cd receiver
-   cargo run -- virtual --channel default --id 1 &
-   cargo run -- virtual --channel default --id 2 &
-   cargo run -- virtual --channel default --id 3 &
+   cargo run -p receiver -- virtual --id 1 --sim-position 32.0002,45.0002,30 --depth 30 &
+   cargo run -p receiver -- virtual --id 2 --sim-position 32.0,45.0003,20 --depth 20 &
+   cargo run -p receiver -- virtual --id 3 --sim-position 31.9998,45.0,40 --depth 40 &
    ```
 
 2. **Monitor system load:**
@@ -428,35 +431,37 @@ This tutorial demonstrates end-to-end testing with virtual receivers.
 
 1. **Create beacons on different channels:**
    ```bash
-   # Channel A beacons
-   beacon-emulator --channel channel_a scenario triangle --spacing 100 \
+   # Channel A beacons. Each daemon needs its own state file and port. Commands reach the
+   # daemon that uses the same --state-file
+   beacon-emulator --channel channel_a --state-file a.json scenario triangle --count 3 --spacing 100 \
                                                          --center 32.0,45.0,10.0 \
                                                          --start-all
    
    # Channel B beacons  
-   beacon-emulator --channel channel_b scenario triangle --spacing 100 \
+   beacon-emulator --channel channel_b --state-file b.json scenario triangle --count 3 --spacing 100 \
                                                          --center 32.1,45.1,10.0 \
                                                          --start-all
    ```
 
 2. **Start daemons for both channels:**
    ```bash
-   beacon-emulator --channel channel_a daemon --auto-start &
-   beacon-emulator --channel channel_b daemon --auto-start &
+   beacon-emulator --channel channel_a --state-file a.json --ipc-port 8765 daemon --auto-start &
+   beacon-emulator --channel channel_b --state-file b.json --ipc-port 8766 daemon --auto-start &
    ```
 
 3. **Start receivers on different channels:**
    ```bash
-   cd receiver
-   cargo run -- virtual --channel channel_a --id 1 &
-   cargo run -- virtual --channel channel_b --id 2 &
+   cargo run -p receiver -- virtual --channel channel_a --port 8765 \
+       --sim-position 32.0002,45.0002,30 --depth 30 &
+   cargo run -p receiver -- virtual --channel channel_b --port 8766 \
+       --sim-position 32.1002,45.1002,30 --depth 30 &
    ```
 
 4. **Verify isolation:**
    ```bash
-   # Monitor each channel separately
-   beacon-emulator --channel channel_a monitor --compact &
-   beacon-emulator --channel channel_b monitor --compact &
+   # Each daemon lists only its own beacons, and each receiver finds its own position
+   beacon-emulator --state-file a.json list
+   beacon-emulator --state-file b.json list
    ```
 
 ## Automated Testing Workflows
@@ -535,7 +540,7 @@ mkdir -p "$RESULTS_DIR"
 # Test 1: Basic functionality
 echo "Test 1: Basic functionality test"
 beacon-emulator --automation-mode reset --force
-beacon-emulator --automation-mode scenario triangle --spacing 100 --start-all
+beacon-emulator --automation-mode scenario triangle --count 3 --spacing 100 --start-all
 beacon-emulator --automation-mode daemon --auto-start --background &
 DAEMON_PID=$!
 
@@ -564,7 +569,7 @@ beacon-emulator --automation-mode stop-all --remove
 echo "Test 3: Movement pattern test"
 beacon-emulator --automation-mode create --lat 32.0 --lon 45.0 \
                                         --movement linear:1.0:90 --start
-beacon-emulator --automation-mode scenario triangle --spacing 200 \
+beacon-emulator --automation-mode scenario triangle --count 3 --spacing 200 \
                                                    --center 32.0,45.0,10.0 \
                                                    --start-all
 beacon-emulator --automation-mode daemon --auto-start --background &

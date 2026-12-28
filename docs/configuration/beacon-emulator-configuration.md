@@ -67,7 +67,7 @@ Contains the standard beacon configuration (see [Beacon Configuration](beacon-co
     "beacon_id": "a3ee99ac-b65c-4689-8e42-a0a043e29c5e",
     "transmission": {
       "interval_ms": 5000,
-      "message_version": "V3",
+      "message_version": "V4",
       "power_level": 255,
       "max_retries": 3,
       "retry_delay_ms": 1000,
@@ -251,7 +251,7 @@ ValidationRules {
     "beacon_id": "test-beacon-001",
     "transmission": {
       "interval_ms": 5000,
-      "message_version": "V3",
+      "message_version": "V4",
       "power_level": 255,
       "max_retries": 3,
       "retry_delay_ms": 1000,
@@ -295,7 +295,7 @@ ValidationRules {
     "beacon_id": "perf-beacon-001",
     "transmission": {
       "interval_ms": 1000,               # High frequency for performance testing
-      "message_version": "V3",
+      "message_version": "V4",
       "power_level": 255,
       "max_retries": 1,                  # Minimal retries for speed
       "adaptive_power": false

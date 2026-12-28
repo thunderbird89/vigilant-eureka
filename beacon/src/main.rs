@@ -2,8 +2,10 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::signal;
+use tokio::time::MissedTickBehavior;
 use tracing::{error, info};
 
 mod beacon_controller;
@@ -23,11 +25,8 @@ type ConcreteBeaconController = BeaconController<
     shared_positioning::MockCommunicationManager,
     shared_positioning::MockTransceiver,
 >;
-use cli::CliCommands;
+use cli::{create_simulated_controller, CliCommands};
 use signal_handler::SignalHandler;
-use shared_positioning::{
-    MockGpsManager, MockPowerManager, MockCommunicationManager, MockTransceiver,
-};
 
 #[derive(Parser)]
 #[command(name = "beacon")]
@@ -166,7 +165,7 @@ async fn run_beacon_service(config_path: &PathBuf) -> Result<()> {
     info!("Beacon ID: {}", config.beacon_id);
     
     // Create beacon controller
-    let beacon_controller = create_beacon_controller(config).await
+    let beacon_controller = create_simulated_controller(config)
         .context("Failed to create beacon controller")?;
     
     let beacon_controller: Arc<RwLock<ConcreteBeaconController>> = Arc::new(RwLock::new(beacon_controller));
@@ -191,6 +190,7 @@ async fn run_beacon_service(config_path: &PathBuf) -> Result<()> {
     
     // Run main service loop with signal handling
     tokio::select! {
+        () = run_control_loop(&beacon_controller) => {}
         result = signal_handler.run() => {
             match result {
                 Ok(()) => info!("Signal handler completed successfully"),
@@ -215,28 +215,27 @@ async fn run_beacon_service(config_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn create_beacon_controller(config: BeaconConfig) -> Result<ConcreteBeaconController> {
-    // Create mock managers for demonstration
-    // In a real implementation, these would be actual hardware interfaces
-    let gps_config = shared_positioning::GpsConfig {
-        acquisition_timeout_s: config.gps.acquisition_timeout_s,
-        update_interval_s: config.gps.update_interval_s,
-        min_satellite_count: config.gps.min_satellite_count,
-        accuracy_threshold_m: config.gps.accuracy_threshold_m,
-        cold_start_timeout_s: config.gps.cold_start_timeout_s,
-    };
-    let gps_manager = MockGpsManager::with_test_positions(gps_config)
-        .context("Failed to create GPS manager")?;
-    
-    let power_manager = MockPowerManager::new();
-    let communication_manager = MockCommunicationManager::new();
-    let transceiver = MockTransceiver::new(1);
-    
-    BeaconController::new(
-        config,
-        gps_manager,
-        power_manager,
-        communication_manager,
-        transceiver,
-    ).context("Failed to create beacon controller")
+/// Drive the controller. It is locked only for one cycle at a time, so that a
+/// configuration reload or a shutdown gets its turn.
+async fn run_control_loop(controller: &RwLock<ConcreteBeaconController>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if let Err(e) = controller.write().await.run_cycle() {
+            error!("Beacon control cycle failed: {}", e);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    // Regression: `deploy fleet add-beacons` used -d for two options and panicked.
+    #[test]
+    fn command_line_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
 }

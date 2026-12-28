@@ -3,7 +3,6 @@
 
 use std::time::{Duration, SystemTime, Instant};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
 use uuid::Uuid;
 use serde::{Serialize, Deserialize};
 
@@ -16,9 +15,9 @@ use shared_positioning::{
     ErrorLogEntry, CommErrorSeverity, CommError, TransmissionManager,
     TransmissionConfig, TransmissionError,
     TransmissionStatistics, TransmissionMessageVersion, TransmissionPriority,
-    EnvironmentalConditions,
+    EnvironmentalConditions, TransceiverConfig, anchor_id_from_uuid, unix_time_us,
     // Configuration imports
-    BeaconConfig, BeaconMessageVersion as MessageVersion, EmergencyConfig,
+    BeaconConfig, BeaconGpsConfig, BeaconMessageVersion as MessageVersion, EmergencyConfig,
     // Enhanced error handling imports
     BeaconError, BeaconErrorContext, DiagnosticSystemManager, HealthAlert,
     GpsErrorType, PowerErrorType, CommunicationErrorType, TransmissionErrorType,
@@ -184,6 +183,66 @@ enum ControlMessage {
     Shutdown,
 }
 
+/// Settings for the GPS manager. `BeaconConfig` does not offer the advanced
+/// features (dead reckoning, prediction, ...), so they stay off.
+pub fn gps_manager_config(gps: &BeaconGpsConfig) -> GpsConfig {
+    GpsConfig {
+        acquisition_timeout_s: gps.acquisition_timeout_s,
+        update_interval_s: gps.update_interval_s,
+        min_satellite_count: gps.min_satellite_count,
+        accuracy_threshold_m: gps.accuracy_threshold_m,
+        cold_start_timeout_s: gps.cold_start_timeout_s,
+        enabled_constellations: vec![GnssConstellation::GPS],
+        constellation_priorities: std::collections::HashMap::new(),
+        min_elevation_deg: 10.0,
+        max_hdop: 5.0,
+        max_vdop: 5.0,
+        spoofing_detection_enabled: false,
+        dead_reckoning_enabled: false,
+        position_prediction_enabled: false,
+        quality_scoring_enabled: false,
+    }
+}
+
+/// Settings for the transceiver. Emergency messages carry about 2 KB of text,
+/// more than the default buffer holds.
+pub fn transceiver_config() -> TransceiverConfig {
+    TransceiverConfig { buffer_size: 4096, ..Default::default() }
+}
+
+/// Number of log entries kept for the status report.
+const MAX_LOG_ENTRIES: usize = 100;
+
+/// When each periodic task of the control loop last ran.
+struct TaskTimers {
+    gps: Instant,
+    transmission: Instant,
+    power: Instant,
+    communication: Instant,
+    health: Instant,
+    diagnostic_report: Instant,
+    environment: Instant,
+    hardware: Instant,
+    reliability: Instant,
+}
+
+impl TaskTimers {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            gps: now,
+            transmission: now,
+            power: now,
+            communication: now,
+            health: now,
+            diagnostic_report: now,
+            environment: now,
+            hardware: now,
+            reliability: now,
+        }
+    }
+}
+
 /// Main beacon controller that orchestrates all subsystems
 pub struct BeaconController<G, P, C, T> 
 where
@@ -193,35 +252,36 @@ where
     T: TransceiverInterface + Send + 'static,
 {
     config: BeaconConfig,
-    operational_state: OperationalState,
-    gps_manager: G,
-    power_manager: P,
-    communication_manager: C,
-    transceiver: T,
+    pub operational_state: OperationalState,
+    pub gps_manager: G,
+    pub power_manager: P,
+    pub communication_manager: C,
+    pub transceiver: T,
     transmission_config: TransmissionConfig,
     transmission_statistics: TransmissionStatistics,
     start_time: SystemTime,
-    last_transmission: Option<SystemTime>,
-    last_gps_update: Option<SystemTime>,
+    pub last_transmission: Option<SystemTime>,
+    pub last_gps_update: Option<SystemTime>,
     last_communication: Option<SystemTime>,
-    transmission_sequence: u16,
+    pub transmission_sequence: u16,
     current_power_level: u8,
     environmental_conditions: EnvironmentalConditions,
-    error_log: Vec<ErrorLogEntry>,
+    pub error_log: Vec<ErrorLogEntry>,
     control_sender: Option<Sender<ControlMessage>>,
     control_receiver: Option<Receiver<ControlMessage>>,
     running: bool,
+    timers: TaskTimers,
     // Enhanced error handling and diagnostics
     diagnostic_system: DiagnosticSystemManager,
     last_diagnostic_report: Option<SystemTime>,
     // Environmental monitoring and adaptation
-    environmental_monitor: EnvironmentalMonitor,
+    pub environmental_monitor: EnvironmentalMonitor,
     last_environmental_update: Option<SystemTime>,
     // Hardware fault detection and recovery
-    hardware_monitor: HardwareMonitor,
+    pub hardware_monitor: HardwareMonitor,
     last_hardware_diagnostic: Option<SystemTime>,
     // System reliability monitoring
-    reliability_monitor: ReliabilityMonitor,
+    pub reliability_monitor: ReliabilityMonitor,
     last_reliability_report: Option<SystemTime>,
     // Advanced reliability and fault tolerance features
     watchdog_timer: WatchdogTimer,
@@ -287,13 +347,19 @@ where
             control_sender: Some(sender),
             control_receiver: Some(receiver),
             running: false,
+            timers: TaskTimers::new(),
             diagnostic_system,
             last_diagnostic_report: None,
             // Initialize environmental monitoring
             environmental_monitor: EnvironmentalMonitor::new(EnvironmentalThresholds::default()),
             last_environmental_update: None,
             // Initialize hardware monitoring
-            hardware_monitor: HardwareMonitor::new(HardwareMonitorConfig::default()),
+            // The monitor's automatic recovery only simulates its steps by sleeping,
+            // which would stop the position broadcasts for many seconds
+            hardware_monitor: HardwareMonitor::new(HardwareMonitorConfig {
+                auto_recovery_enabled: false,
+                ..Default::default()
+            }),
             last_hardware_diagnostic: None,
             // Initialize reliability monitoring
             reliability_monitor: ReliabilityMonitor::new(ReliabilityThresholds::default()),
@@ -310,9 +376,10 @@ where
     
     /// Create watchdog timer for system monitoring
     fn create_watchdog_timer(config: &BeaconConfig) -> Result<WatchdogTimer, BeaconError> {
+        let system_timeout_ms = u64::from(config.hardware.watchdog_config.timeout_s) * 1000;
         let watchdog_config = WatchdogConfig {
             enabled: config.hardware.watchdog_config.enabled,
-            system_timeout_ms: (config.hardware.watchdog_config.timeout_s * 1000) as u64,
+            system_timeout_ms,
             component_timeouts: {
                 let mut timeouts = std::collections::HashMap::new();
                 timeouts.insert("gps".to_string(), (config.gps.acquisition_timeout_s * 1000) as u64);
@@ -324,7 +391,8 @@ where
             max_recovery_attempts: 3,
             auto_recovery_enabled: true,
             emergency_shutdown_enabled: config.emergency.emergency_mode_enabled,
-            heartbeat_interval_ms: 5000,
+            // The watchdog requires less than half of the timeout
+            heartbeat_interval_ms: system_timeout_ms / 4,
         };
 
         WatchdogTimer::new(watchdog_config).map_err(|e| BeaconError::SystemError {
@@ -425,7 +493,7 @@ where
     }
 
     /// Validate beacon configuration
-    fn validate_config(config: &BeaconConfig) -> Result<(), BeaconError> {
+    pub fn validate_config(config: &BeaconConfig) -> Result<(), BeaconError> {
         if config.transmission.interval_ms < 1000 || config.transmission.interval_ms > 60000 {
             return Err(BeaconError::ConfigurationError {
                 error_type: ConfigurationErrorType::ParameterOutOfRange,
@@ -456,7 +524,8 @@ where
         Ok(())
     }
     
-    /// Start beacon operation
+    /// Start beacon operation. Returns when all subsystems are set up; the caller
+    /// then has to call [`Self::run_cycle`] about every 100 ms.
     pub fn start(&mut self) -> Result<(), BeaconError> {
         if self.running {
             return Ok(());
@@ -465,23 +534,8 @@ where
         self.log_info("Starting beacon controller");
         self.operational_state = OperationalState::Initializing;
         
-        // Initialize GPS manager - convert beacon config to GPS config
-        let gps_config = shared_positioning::GpsConfig {
-            acquisition_timeout_s: self.config.gps.acquisition_timeout_s,
-            update_interval_s: self.config.gps.update_interval_s,
-            min_satellite_count: self.config.gps.min_satellite_count,
-            accuracy_threshold_m: self.config.gps.accuracy_threshold_m,
-            cold_start_timeout_s: self.config.gps.cold_start_timeout_s,
-            enabled_constellations: vec![GnssConstellation::GPS],
-            constellation_priorities: std::collections::HashMap::new(),
-            min_elevation_deg: 10.0,
-            max_hdop: 5.0,
-            max_vdop: 5.0,
-            spoofing_detection_enabled: false,
-            dead_reckoning_enabled: false,
-            position_prediction_enabled: false,
-            quality_scoring_enabled: false,
-        };
+        // Initialize GPS manager
+        let gps_config = gps_manager_config(&self.config.gps);
         self.gps_manager.configure(gps_config)?;
         self.gps_manager.start_acquisition()?;
         self.operational_state = OperationalState::GpsAcquisition;
@@ -516,14 +570,17 @@ where
         };
         self.communication_manager.configure(comm_config)?;
         
+        self.transceiver.configure(transceiver_config())
+            .and_then(|()| self.transceiver.set_transmission_power(self.current_power_level))
+            .map_err(|_| self.transmission_error(TransmissionErrorType::TransceiverFault))?;
+        
         self.running = true;
         self.start_time = SystemTime::now();
         
         // Start advanced reliability and fault tolerance systems
         self.start_advanced_reliability_systems()?;
         
-        // Start main control loop
-        self.run_control_loop()?;
+        self.timers = TaskTimers::new();
         
         Ok(())
     }
@@ -594,38 +651,8 @@ where
         self.log_info("Updating beacon configuration");
         
         // Update GPS configuration if changed
-        let new_gps_config = shared_positioning::GpsConfig {
-            acquisition_timeout_s: config.gps.acquisition_timeout_s,
-            update_interval_s: config.gps.update_interval_s,
-            min_satellite_count: config.gps.min_satellite_count,
-            accuracy_threshold_m: config.gps.accuracy_threshold_m,
-            cold_start_timeout_s: config.gps.cold_start_timeout_s,
-            enabled_constellations: vec![GnssConstellation::GPS],
-            constellation_priorities: std::collections::HashMap::new(),
-            min_elevation_deg: 10.0,
-            max_hdop: 5.0,
-            max_vdop: 5.0,
-            spoofing_detection_enabled: false,
-            dead_reckoning_enabled: false,
-            position_prediction_enabled: false,
-            quality_scoring_enabled: false,
-        };
-        let current_gps_config = shared_positioning::GpsConfig {
-            acquisition_timeout_s: self.config.gps.acquisition_timeout_s,
-            update_interval_s: self.config.gps.update_interval_s,
-            min_satellite_count: self.config.gps.min_satellite_count,
-            accuracy_threshold_m: self.config.gps.accuracy_threshold_m,
-            cold_start_timeout_s: self.config.gps.cold_start_timeout_s,
-            enabled_constellations: vec![GnssConstellation::GPS],
-            constellation_priorities: std::collections::HashMap::new(),
-            min_elevation_deg: 10.0,
-            max_hdop: 5.0,
-            max_vdop: 5.0,
-            spoofing_detection_enabled: false,
-            dead_reckoning_enabled: false,
-            position_prediction_enabled: false,
-            quality_scoring_enabled: false,
-        };
+        let new_gps_config = gps_manager_config(&config.gps);
+        let current_gps_config = gps_manager_config(&self.config.gps);
         if new_gps_config != current_gps_config {
             self.gps_manager.configure(new_gps_config)?;
         }
@@ -790,12 +817,7 @@ where
         };
 
         // Get current position for emergency beacon
-        let position = self.gps_manager.get_current_position()
-            .map(|pos| GeodeticPosition {
-                latitude: pos.latitude,
-                longitude: pos.longitude,
-                depth: pos.altitude,
-            });
+        let position = self.broadcast_position();
 
         // Activate emergency beacon system
         let emergency_message = format!("Emergency: {:?}", emergency_type);
@@ -845,119 +867,108 @@ where
         Ok(())
     }
     
-    /// Main control loop that coordinates all subsystems
-    fn run_control_loop(&mut self) -> Result<(), BeaconError> {
-        let mut last_gps_update = Instant::now();
-        let mut last_transmission = Instant::now();
-        let mut last_power_check = Instant::now();
-        let mut last_communication_check = Instant::now();
-        let mut last_health_check = Instant::now();
-        let mut last_diagnostic_report = Instant::now();
-        let mut last_environmental_check = Instant::now();
-        let mut last_hardware_diagnostic = Instant::now();
-        let mut last_reliability_check = Instant::now();
+    /// Run the periodic tasks that are due. Does nothing unless started.
+    pub fn run_cycle(&mut self) -> Result<(), BeaconError> {
+        if !self.running {
+            return Ok(());
+        }
         
-        while self.running {
-            let now = Instant::now();
-            
-            // Update GPS manager
-            if now.duration_since(last_gps_update) >= Duration::from_secs(1) {
-                if let Err(e) = self.update_gps() {
-                    self.log_error(&format!("GPS update failed: {}", e));
-                }
-                last_gps_update = now;
+        let now = Instant::now();
+        
+        // Update GPS manager
+        if now.duration_since(self.timers.gps) >= Duration::from_secs(1) {
+            if let Err(e) = self.update_gps() {
+                self.log_error(&format!("GPS update failed: {}", e));
             }
-            
-            // Check power status
-            if now.duration_since(last_power_check) >= Duration::from_secs(5) {
-                if let Err(e) = self.check_power_status() {
-                    self.log_error(&format!("Power check failed: {}", e));
-                }
-                last_power_check = now;
+            self.timers.gps = now;
+        }
+        
+        // Check power status
+        if now.duration_since(self.timers.power) >= Duration::from_secs(5) {
+            if let Err(e) = self.check_power_status() {
+                self.log_error(&format!("Power check failed: {}", e));
             }
-            
-            // Handle transmissions
-            let transmission_interval = if self.operational_state == OperationalState::Emergency {
-                Duration::from_millis(self.config.emergency.emergency_interval_ms as u64)
-            } else {
-                Duration::from_millis(self.config.transmission.interval_ms as u64)
-            };
-            
-            if now.duration_since(last_transmission) >= transmission_interval {
-                if let Err(e) = self.handle_transmission() {
-                    self.log_error(&format!("Transmission failed: {}", e));
-                }
-                last_transmission = now;
+            self.timers.power = now;
+        }
+        
+        // Handle transmissions
+        let transmission_interval = if self.operational_state == OperationalState::Emergency {
+            Duration::from_millis(self.config.emergency.emergency_interval_ms as u64)
+        } else {
+            Duration::from_millis(self.config.transmission.interval_ms as u64)
+        };
+        
+        if now.duration_since(self.timers.transmission) >= transmission_interval {
+            if let Err(e) = self.handle_transmission() {
+                self.log_error(&format!("Transmission failed: {}", e));
             }
-            
-            // Check communication (less frequently)
-            if now.duration_since(last_communication_check) >= Duration::from_secs(60) {
-                if let Err(e) = self.check_communication() {
-                    self.log_warning(&format!("Communication check failed: {}", e));
-                }
-                last_communication_check = now;
+            self.timers.transmission = now;
+        }
+        
+        // Check communication (less frequently)
+        if now.duration_since(self.timers.communication) >= Duration::from_secs(60) {
+            if let Err(e) = self.check_communication() {
+                self.log_warning(&format!("Communication check failed: {}", e));
             }
+            self.timers.communication = now;
+        }
+        
+        // Check system health periodically
+        if now.duration_since(self.timers.health) >= Duration::from_secs(30) {
+            self.check_system_health();
+            self.timers.health = now;
+        }
+        
+        // Generate diagnostic report periodically
+        if now.duration_since(self.timers.diagnostic_report) >= Duration::from_secs(300) { // Every 5 minutes
+            let report = self.generate_diagnostic_report();
+            self.last_diagnostic_report = Some(SystemTime::now());
             
-            // Check system health periodically
-            if now.duration_since(last_health_check) >= Duration::from_secs(30) {
-                self.check_system_health();
-                last_health_check = now;
-            }
+            // Log key metrics from the report
+            self.log_info(&format!(
+                "Diagnostic report: Health score: {:.2}, Error rate: {:.1}/hr, Battery: {:.1}%",
+                report.system_health.overall_health_score,
+                report.error_statistics.error_rate_per_hour,
+                report.system_health.power_health.estimated_runtime_hours
+            ));
             
-            // Generate diagnostic report periodically
-            if now.duration_since(last_diagnostic_report) >= Duration::from_secs(300) { // Every 5 minutes
-                let report = self.generate_diagnostic_report();
-                self.last_diagnostic_report = Some(SystemTime::now());
-                
-                // Log key metrics from the report
-                self.log_info(&format!(
-                    "Diagnostic report: Health score: {:.2}, Error rate: {:.1}/hr, Battery: {:.1}%",
-                    report.system_health.overall_health_score,
-                    report.error_statistics.error_rate_per_hour,
-                    report.system_health.power_health.estimated_runtime_hours
-                ));
-                
-                last_diagnostic_report = now;
-            }
+            self.timers.diagnostic_report = now;
+        }
 
-            // Environmental monitoring and adaptation
-            if now.duration_since(last_environmental_check) >= Duration::from_secs(30) { // Every 30 seconds
-                if let Err(e) = self.update_environmental_monitoring() {
-                    self.log_warning(&format!("Environmental monitoring failed: {}", e));
-                }
-                last_environmental_check = now;
+        // Environmental monitoring and adaptation
+        if now.duration_since(self.timers.environment) >= Duration::from_secs(30) { // Every 30 seconds
+            if let Err(e) = self.update_environmental_monitoring() {
+                self.log_warning(&format!("Environmental monitoring failed: {}", e));
             }
+            self.timers.environment = now;
+        }
 
-            // Hardware diagnostics
-            if now.duration_since(last_hardware_diagnostic) >= Duration::from_secs(120) { // Every 2 minutes
-                if let Err(e) = self.run_hardware_diagnostics() {
-                    self.log_error(&format!("Hardware diagnostics failed: {}", e));
-                }
-                last_hardware_diagnostic = now;
+        // Hardware diagnostics
+        if now.duration_since(self.timers.hardware) >= Duration::from_secs(120) { // Every 2 minutes
+            if let Err(e) = self.run_hardware_diagnostics() {
+                self.log_error(&format!("Hardware diagnostics failed: {}", e));
             }
+            self.timers.hardware = now;
+        }
 
-            // Reliability monitoring
-            if now.duration_since(last_reliability_check) >= Duration::from_secs(600) { // Every 10 minutes
-                if let Err(e) = self.update_reliability_monitoring() {
-                    self.log_warning(&format!("Reliability monitoring failed: {}", e));
-                }
-                last_reliability_check = now;
+        // Reliability monitoring
+        if now.duration_since(self.timers.reliability) >= Duration::from_secs(600) { // Every 10 minutes
+            if let Err(e) = self.update_reliability_monitoring() {
+                self.log_warning(&format!("Reliability monitoring failed: {}", e));
             }
+            self.timers.reliability = now;
+        }
 
-            // Advanced reliability and fault tolerance monitoring
-            if let Err(e) = self.process_advanced_reliability_monitoring() {
-                self.log_error(&format!("Advanced reliability monitoring failed: {}", e));
+        // Advanced reliability and fault tolerance monitoring
+        if let Err(e) = self.process_advanced_reliability_monitoring() {
+            self.log_error(&format!("Advanced reliability monitoring failed: {}", e));
+        }
+        
+        // Process control messages
+        if let Some(receiver) = &self.control_receiver {
+            if let Ok(message) = receiver.try_recv() {
+                self.handle_control_message(message)?;
             }
-            
-            // Process control messages
-            if let Some(receiver) = &self.control_receiver {
-                if let Ok(message) = receiver.try_recv() {
-                    self.handle_control_message(message)?;
-                }
-            }
-            
-            // Sleep briefly to prevent busy waiting
-            thread::sleep(Duration::from_millis(100));
         }
         
         Ok(())
@@ -1029,12 +1040,7 @@ where
                     severity: EmergencySeverity::Critical,
                 };
                 
-                let position = self.gps_manager.get_current_position()
-                    .map(|pos| GeodeticPosition {
-                        latitude: pos.latitude,
-                        longitude: pos.longitude,
-                        depth: pos.altitude,
-                    });
+                let position = self.broadcast_position();
 
                 if let Err(e) = self.emergency_beacon_system.activate_emergency(
                     emergency_type,
@@ -1253,16 +1259,13 @@ where
 
     /// Process emergency beacon operations
     fn process_emergency_beacon_operations(&mut self) -> Result<(), BeaconError> {
-        let position = self.gps_manager.get_current_position()
-            .map(|pos| GeodeticPosition {
-                latitude: pos.latitude,
-                longitude: pos.longitude,
-                depth: pos.altitude,
-            });
+        let position = self.broadcast_position();
 
-        // Send identification broadcast
-        if let Err(e) = self.emergency_beacon_system.send_identification_broadcast(position, &mut self.transceiver) {
-            self.log_warning(&format!("Emergency beacon identification broadcast failed: {}", e));
+        // Send identification broadcast. Without a fix it would state 0°N 0°E.
+        if position.is_some() {
+            if let Err(e) = self.emergency_beacon_system.send_identification_broadcast(position, &mut self.transceiver) {
+                self.log_warning(&format!("Emergency beacon identification broadcast failed: {}", e));
+            }
         }
 
         // Process emergency transmissions if in emergency mode
@@ -1321,10 +1324,16 @@ where
     }
     
     /// Update GPS status and handle state transitions
-    fn update_gps(&mut self) -> Result<(), BeaconError> {
+    pub fn update_gps(&mut self) -> Result<(), BeaconError> {
         if let Err(gps_error) = self.gps_manager.update() {
+            let error_type = match gps_error {
+                GpsError::AcquisitionTimeout => GpsErrorType::AcquisitionTimeout,
+                GpsError::SignalLost => GpsErrorType::SignalLost,
+                GpsError::ConfigurationInvalid => GpsErrorType::ConfigurationInvalid,
+                _ => GpsErrorType::HardwareFault,
+            };
             let beacon_error = BeaconError::GpsError {
-                error_type: GpsErrorType::HardwareFault,
+                error_type,
                 last_known_position: self.gps_manager.get_current_position()
                     .map(|pos| (pos.latitude, pos.longitude, pos.altitude, SystemTime::now())),
                 satellite_count: self.gps_manager.get_satellite_count(),
@@ -1392,7 +1401,7 @@ where
     }
     
     /// Check power status and handle power-related emergencies
-    fn check_power_status(&mut self) -> Result<(), BeaconError> {
+    pub fn check_power_status(&mut self) -> Result<(), BeaconError> {
         let battery_status = match self.power_manager.get_battery_status() {
             Ok(status) => status,
             Err(power_error) => {
@@ -1527,57 +1536,34 @@ where
     }
     
     /// Handle message transmission
-    fn handle_transmission(&mut self) -> Result<(), BeaconError> {
-        // Get current position
-        let position = if let Some(gps_pos) = self.gps_manager.get_current_position() {
-            GeodeticPosition {
-                latitude: gps_pos.latitude,
-                longitude: gps_pos.longitude,
-                depth: gps_pos.altitude,
-            }
-        } else {
-            // Use last known position or default
+    pub fn handle_transmission(&mut self) -> Result<(), BeaconError> {
+        let Some(position) = self.broadcast_position() else {
             self.log_warning("No GPS position available for transmission");
-            return Err(BeaconError::TransmissionError {
-                error_type: TransmissionErrorType::MessageBuildFailed,
-                message_sequence: self.transmission_sequence,
-                transmission_power: self.current_power_level,
-                retry_count: 0,
-            });
+            return Err(self.transmission_error(TransmissionErrorType::MessageBuildFailed));
         };
         
-        // Calculate signal quality based on GPS and power status
         let signal_quality = self.calculate_signal_quality();
-        
-        // Build message based on configured version using MessageBuilder
+        let beacon_id = self.config.beacon_id;
+        let sequence = self.transmission_sequence;
         let message_builder = MessageBuilder::new();
-        let message_data = match self.config.transmission.message_version {
-            MessageVersion::V1 => {
-                let legacy_id = self.beacon_id_to_u16();
-                message_builder.build_v1_message(legacy_id, position, signal_quality, self.transmission_sequence)
-            }
-            MessageVersion::V2 => {
-                let legacy_id = self.beacon_id_to_u16();
-                message_builder.build_v2_message(legacy_id, position, signal_quality, self.transmission_sequence)
-            }
-            MessageVersion::V3 => {
-                message_builder.build_v3_message(self.config.beacon_id, position, signal_quality, self.transmission_sequence)
-            }
-        }.map_err(|_| BeaconError::TransmissionError {
-            error_type: TransmissionErrorType::MessageBuildFailed,
-            message_sequence: self.transmission_sequence,
-            transmission_power: self.current_power_level,
-            retry_count: 0,
-        })?;
         
-        // Transmit message
+        // Nothing may come between taking the time and transmitting: each
+        // millisecond is about 1.5 m of range error. A failed transmission is not
+        // repeated; the next call builds a new message with a new time.
+        let transmit_time_us = unix_time_us();
+        let message_data = match self.config.transmission.message_version {
+            MessageVersion::V1 => message_builder.build_v1_message_at(
+                anchor_id_from_uuid(&beacon_id), position, signal_quality, sequence, transmit_time_us),
+            MessageVersion::V2 => message_builder.build_v2_message_at(
+                anchor_id_from_uuid(&beacon_id), position, signal_quality, sequence, transmit_time_us),
+            MessageVersion::V3 => message_builder.build_v3_message_at(
+                beacon_id, position, signal_quality, sequence, transmit_time_us),
+            MessageVersion::V4 => message_builder.build_v4_message(
+                beacon_id, position, signal_quality, sequence, transmit_time_us),
+        }.map_err(|_| self.transmission_error(TransmissionErrorType::MessageBuildFailed))?;
+        
         self.transceiver.transmit_message(&message_data)
-            .map_err(|_| BeaconError::TransmissionError {
-                error_type: TransmissionErrorType::TransceiverFault,
-                message_sequence: self.transmission_sequence,
-                transmission_power: self.current_power_level,
-                retry_count: 0,
-            })?;
+            .map_err(|_| self.transmission_error(TransmissionErrorType::TransceiverFault))?;
         
         // Update transmission tracking
         self.transmission_sequence = self.transmission_sequence.wrapping_add(1);
@@ -1586,8 +1572,27 @@ where
         Ok(())
     }
     
+    /// Position to broadcast: the GPS fix at the configured transducer depth.
+    /// GPS altitude is height above the ellipsoid, not above the water.
+    fn broadcast_position(&self) -> Option<GeodeticPosition> {
+        self.gps_manager.get_current_position().map(|fix| GeodeticPosition {
+            latitude: fix.latitude,
+            longitude: fix.longitude,
+            depth: self.config.hardware.transducer_depth_m,
+        })
+    }
+    
+    fn transmission_error(&self, error_type: TransmissionErrorType) -> BeaconError {
+        BeaconError::TransmissionError {
+            error_type,
+            message_sequence: self.transmission_sequence,
+            transmission_power: self.current_power_level,
+            retry_count: 0,
+        }
+    }
+    
     /// Check communication status and handle updates
-    fn check_communication(&mut self) -> Result<(), BeaconError> {
+    pub fn check_communication(&mut self) -> Result<(), BeaconError> {
         // Try to connect if not connected
         if !self.communication_manager.is_connected() {
             if let Err(e) = self.communication_manager.connect() {
@@ -1665,12 +1670,6 @@ where
         }
     }
     
-    /// Convert UUID to u16 for legacy message formats
-    fn beacon_id_to_u16(&self) -> u16 {
-        let bytes = self.config.beacon_id.as_bytes();
-        (bytes[0] as u16) << 8 | (bytes[1] as u16)
-    }
-    
     /// Create status report for communication
     fn create_status_report(&self) -> StatusReport {
         let battery_status = self.power_manager.get_battery_status()
@@ -1716,7 +1715,7 @@ where
     }
     
     /// Get transmission statistics
-    fn get_transmission_stats(&self) -> CommTransmissionStats {
+    pub fn get_transmission_stats(&self) -> CommTransmissionStats {
         CommTransmissionStats {
             messages_sent: self.transmission_sequence as u64,
             transmission_failures: 0, // TODO: Track transmission failures
@@ -1728,7 +1727,7 @@ where
     }
     
     /// Log beacon error with enhanced diagnostics
-    fn log_beacon_error(&mut self, error: BeaconError) -> Option<RecoveryStrategy> {
+    pub fn log_beacon_error(&mut self, error: BeaconError) -> Option<RecoveryStrategy> {
         let context = self.create_beacon_error_context();
         self.diagnostic_system.log_beacon_error(error, context)
     }
@@ -1811,7 +1810,7 @@ where
     }
     
     /// Check system health and handle alerts
-    fn check_system_health(&mut self) {
+    pub fn check_system_health(&mut self) {
         let alerts = self.diagnostic_system.check_system_health();
         
         for alert in alerts {
@@ -1832,12 +1831,12 @@ where
     }
     
     /// Apply recovery strategy based on error analysis
-    fn apply_recovery_strategy(&mut self, strategy: RecoveryStrategy) -> Result<(), BeaconError> {
+    pub(crate) fn apply_recovery_strategy(&mut self, strategy: RecoveryStrategy) -> Result<(), BeaconError> {
         match strategy {
             RecoveryStrategy::Retry { max_attempts, delay_ms, .. } => {
+                // The control loop runs the failed task again when it is next due.
+                // Waiting here would stop the position broadcasts for seconds.
                 self.log_info(&format!("Applying retry strategy: max {} attempts, delay {} ms", max_attempts, delay_ms));
-                thread::sleep(Duration::from_millis(delay_ms));
-                // The actual retry will happen in the calling code
             }
             RecoveryStrategy::Fallback { fallback_mode, expected_accuracy_degradation } => {
                 self.log_warning(&format!("Applying fallback strategy: {} (accuracy degradation: {}x)", 
@@ -1917,47 +1916,41 @@ where
         Ok(())
     }
     
-    /// Log informational message
-    fn log_info(&mut self, message: &str) {
-        let entry = ErrorLogEntry {
+    /// Keep a message for the status report. Only the newest are kept: the
+    /// beacon runs for weeks and every report carries the whole log.
+    fn push_log_entry(&mut self, severity: CommErrorSeverity, message: &str) {
+        if self.error_log.len() >= MAX_LOG_ENTRIES {
+            self.error_log.remove(0);
+        }
+        self.error_log.push(ErrorLogEntry {
             timestamp: SystemTime::now(),
-            severity: CommErrorSeverity::Info,
+            severity,
             message: message.to_string(),
             context: format!("State: {:?}", self.operational_state),
             recovery_action: None,
-        };
-        self.error_log.push(entry);
+        });
+    }
+    
+    /// Log informational message
+    fn log_info(&mut self, message: &str) {
+        self.push_log_entry(CommErrorSeverity::Info, message);
         println!("[INFO] {}", message);
     }
     
     /// Log warning message
     fn log_warning(&mut self, message: &str) {
-        let entry = ErrorLogEntry {
-            timestamp: SystemTime::now(),
-            severity: CommErrorSeverity::Warning,
-            message: message.to_string(),
-            context: format!("State: {:?}", self.operational_state),
-            recovery_action: None,
-        };
-        self.error_log.push(entry);
+        self.push_log_entry(CommErrorSeverity::Warning, message);
         println!("[WARN] {}", message);
     }
     
     /// Log error message
     fn log_error(&mut self, message: &str) {
-        let entry = ErrorLogEntry {
-            timestamp: SystemTime::now(),
-            severity: CommErrorSeverity::Error,
-            message: message.to_string(),
-            context: format!("State: {:?}", self.operational_state),
-            recovery_action: None,
-        };
-        self.error_log.push(entry);
+        self.push_log_entry(CommErrorSeverity::Error, message);
         println!("[ERROR] {}", message);
     }
 
     /// Update environmental monitoring and handle adaptation actions
-    fn update_environmental_monitoring(&mut self) -> Result<(), BeaconError> {
+    pub fn update_environmental_monitoring(&mut self) -> Result<(), BeaconError> {
         // Collect current environmental conditions
         let battery_status = self.power_manager.get_battery_status()
             .map_err(|e| BeaconError::PowerError {
@@ -2196,7 +2189,7 @@ where
     }
 
     /// Run hardware diagnostics and handle fault detection
-    fn run_hardware_diagnostics(&mut self) -> Result<(), BeaconError> {
+    pub fn run_hardware_diagnostics(&mut self) -> Result<(), BeaconError> {
         if !self.hardware_monitor.is_monitoring_active() {
             self.hardware_monitor.start_monitoring();
         }
@@ -2315,7 +2308,7 @@ where
     }
 
     /// Update reliability monitoring and generate reports
-    fn update_reliability_monitoring(&mut self) -> Result<(), BeaconError> {
+    pub fn update_reliability_monitoring(&mut self) -> Result<(), BeaconError> {
         if !self.reliability_monitor.is_monitoring_active() {
             self.reliability_monitor.start_monitoring();
         }
@@ -2587,7 +2580,8 @@ mod tests {
         let gps_manager = MockGpsManager::new(GpsConfig::default()).unwrap();
         let power_manager = MockPowerManager::new();
         let comm_manager = MockCommunicationManager::new();
-        let transceiver = MockTransceiver::new(1);
+        let mut transceiver = MockTransceiver::new(1);
+        transceiver.configure(transceiver_config()).unwrap();
         
         BeaconController::new(config, gps_manager, power_manager, comm_manager, transceiver).unwrap()
     }
@@ -2638,23 +2632,12 @@ mod tests {
     }
     
     #[test]
-    fn test_beacon_id_to_u16_conversion() {
-        let controller = create_test_controller();
-        let u16_id = controller.beacon_id_to_u16();
-        
-        // Should be derived from first two bytes of UUID
-        let uuid_bytes = controller.config.beacon_id.as_bytes();
-        let expected = (uuid_bytes[0] as u16) << 8 | (uuid_bytes[1] as u16);
-        assert_eq!(u16_id, expected);
-    }
-    
-    #[test]
     fn test_emergency_config_default() {
         let beacon_config = BeaconConfig::new(Uuid::new_v4());
         let config = &beacon_config.emergency;
-        assert_eq!(config.emergency_interval_ms, 5000);
+        assert_eq!(config.emergency_interval_ms, 1000);
         assert!(config.emergency_mode_enabled);
-        assert!(config.auto_recovery_enabled);
+        assert!(!config.auto_recovery_enabled);
     }
     
     #[test]

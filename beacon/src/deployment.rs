@@ -16,7 +16,7 @@ use shared_positioning::{BeaconConfig, BeaconMessageVersion as MessageVersion, E
 use crate::beacon_controller::BeaconStatus;
 use crate::config::{ConfigManager, validate_config};
 use shared_positioning::{
-    GpsConfig, PowerConfig, CommunicationConfig, GeodeticPosition,
+    BeaconCommunicationConfig, BeaconGpsConfig, BeaconPowerConfig, GeodeticPosition,
 };
 
 /// Serializable wrapper for GeodeticPosition
@@ -52,21 +52,22 @@ impl From<SerializableGeodeticPosition> for GeodeticPosition {
 pub struct BeaconConfigTemplate {
     pub transmission_interval_ms: u32,
     pub message_version: MessageVersion,
-    pub gps_config: GpsConfig,
-    pub power_config: PowerConfig,
-    pub communication_config: CommunicationConfig,
+    pub gps_config: BeaconGpsConfig,
+    pub power_config: BeaconPowerConfig,
+    pub communication_config: BeaconCommunicationConfig,
     pub emergency_config: EmergencyConfig,
 }
 
 impl Default for BeaconConfigTemplate {
     fn default() -> Self {
+        let config = BeaconConfig::new(Uuid::nil());
         Self {
-            transmission_interval_ms: 5000,
-            message_version: MessageVersion::V3,
-            gps_config: GpsConfig::default(),
-            power_config: PowerConfig::default(),
-            communication_config: CommunicationConfig::default(),
-            emergency_config: EmergencyConfig::default(),
+            transmission_interval_ms: config.transmission.interval_ms,
+            message_version: config.transmission.message_version,
+            gps_config: config.gps,
+            power_config: config.power,
+            communication_config: config.communication,
+            emergency_config: config.emergency,
         }
     }
 }
@@ -138,7 +139,14 @@ impl ConfigGenerator {
     
     /// Generate a single beacon configuration
     pub fn generate_beacon_config(&self, beacon_id: Option<Uuid>) -> BeaconConfig {
-        BeaconConfig::new(beacon_id.unwrap_or_else(Uuid::new_v4))
+        let mut config = BeaconConfig::new(beacon_id.unwrap_or_else(Uuid::new_v4));
+        config.transmission.interval_ms = self.template.transmission_interval_ms;
+        config.transmission.message_version = self.template.message_version;
+        config.gps = self.template.gps_config.clone();
+        config.power = self.template.power_config.clone();
+        config.communication = self.template.communication_config.clone();
+        config.emergency = self.template.emergency_config.clone();
+        config
     }
     
     /// Generate multiple beacon configurations for a deployment
@@ -162,6 +170,7 @@ impl ConfigGenerator {
             
             // Adjust configuration based on site conditions
             self.adjust_config_for_site(&mut config, site);
+            validate_config(&config).context("The site or the template gives an invalid configuration")?;
             
             // Create deployment record
             let deployment = BeaconDeployment {
@@ -206,6 +215,7 @@ impl ConfigGenerator {
                 config.gps.accuracy_threshold_m = 2.0;
             }
             DeploymentType::Anchored { depth_m } => {
+                config.hardware.transducer_depth_m = f64::from(depth_m);
                 // Anchored beacons may have intermittent GPS
                 if depth_m > 10.0 {
                     config.gps.acquisition_timeout_s = 120;
@@ -445,6 +455,16 @@ impl RemoteConfigManager {
     ) -> Result<ConfigUpdateReport> {
         info!("Applying template to {} beacons", beacon_ids.len());
         
+        let config_updates = self.configs_from_template(beacon_ids, template);
+        self.update_fleet_config(config_updates).await
+    }
+    
+    /// New configurations of those `beacon_ids` that belong to the fleet
+    fn configs_from_template(
+        &self,
+        beacon_ids: Vec<Uuid>,
+        template: BeaconConfigTemplate,
+    ) -> HashMap<Uuid, BeaconConfig> {
         let mut config_updates = HashMap::new();
         let config_generator = ConfigGenerator::with_template(template);
         
@@ -452,12 +472,13 @@ impl RemoteConfigManager {
             // Get existing beacon configuration to preserve beacon ID
             if let Some(deployment) = self.fleet.beacons.get(&beacon_id) {
                 let mut new_config = config_generator.generate_beacon_config(Some(beacon_id));
-                // Preserve any beacon-specific settings if needed
+                // Pins and transducer depth belong to the beacon, not to the template
+                new_config.hardware = deployment.config.hardware.clone();
                 config_updates.insert(beacon_id, new_config);
             }
         }
         
-        self.update_fleet_config(config_updates).await
+        config_updates
     }
     
     async fn simulate_config_update(&self, beacon_id: Uuid, config: &BeaconConfig) -> Result<()> {
@@ -958,4 +979,167 @@ pub struct FleetDeploymentReport {
     pub fleet_summary: FleetSummary,
     pub site_reports: HashMap<String, SiteDeploymentReport>,
     pub generated_at: SystemTime,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    
+    fn site(deployment_type: DeploymentType) -> DeploymentSite {
+        DeploymentSite {
+            site_id: "site".to_string(),
+            name: "Site".to_string(),
+            location: GeodeticPosition { latitude: 32.0, longitude: 45.0, depth: 0.0 }.into(),
+            deployment_type,
+            environmental_conditions: EnvironmentalConditions {
+                temperature_range_c: (5.0, 25.0),
+                wave_height_m: 1.0,
+                current_speed_ms: 0.5,
+                salinity_ppt: 35.0,
+            },
+            expected_beacons: 1,
+        }
+    }
+    
+    #[tokio::test]
+    async fn anchored_beacons_are_configured_with_their_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        for (deployment_type, depth_m) in [
+            (DeploymentType::Surface, 0.0),
+            (DeploymentType::Anchored { depth_m: 5.0 }, 5.0),
+            (DeploymentType::Anchored { depth_m: 40.0 }, 40.0),
+        ] {
+            let deployments = ConfigGenerator::new()
+                .generate_deployment_configs(&site(deployment_type), 1, dir.path())
+                .await
+                .unwrap();
+            let path = dir.path().join(format!("beacon_{}.toml", deployments[0].beacon_id));
+            let config = ConfigManager::new(path).load_config().await.unwrap();
+            assert_eq!(config.hardware.transducer_depth_m, depth_m);
+            assert_eq!(config.transmission.message_version, MessageVersion::V4);
+        }
+    }
+    
+    /// A fleet of one beacon, whose transducer hangs at 12 m
+    fn fleet(beacon_id: Uuid) -> BeaconFleet {
+        let mut config = BeaconConfig::new(beacon_id);
+        config.hardware.transducer_depth_m = 12.0;
+        let deployment = BeaconDeployment {
+            beacon_id,
+            site_id: "site".to_string(),
+            deployment_position: None,
+            deployment_time: SystemTime::now(),
+            expected_battery_life_days: 30,
+            maintenance_schedule_days: 30,
+            config,
+        };
+        BeaconFleet {
+            fleet_id: "fleet".to_string(),
+            name: "Fleet".to_string(),
+            beacons: HashMap::from([(beacon_id, deployment)]),
+            sites: HashMap::new(),
+            created_at: SystemTime::now(),
+            last_updated: SystemTime::now(),
+        }
+    }
+    
+    #[test]
+    fn applying_a_template_keeps_the_depth_of_the_beacon() {
+        let beacon_id = Uuid::new_v4();
+        let manager = RemoteConfigManager::new(fleet(beacon_id));
+        let template = BeaconConfigTemplate { transmission_interval_ms: 7000, ..Default::default() };
+        let configs = manager.configs_from_template(vec![beacon_id, Uuid::new_v4()], template);
+        assert_eq!(configs.len(), 1, "a beacon outside the fleet gets no configuration");
+        assert_eq!(configs[&beacon_id].transmission.interval_ms, 7000);
+        assert_eq!(configs[&beacon_id].hardware.transducer_depth_m, 12.0);
+    }
+    
+    // The simulated network drops some updates. The report must say which, and the fleet
+    // must hold what the beacon really uses, so this holds whatever the network does.
+    #[tokio::test]
+    async fn the_fleet_records_only_updates_that_arrived() {
+        let beacon_id = Uuid::new_v4();
+        let mut manager = RemoteConfigManager::new(fleet(beacon_id));
+        let before = manager.get_fleet().beacons[&beacon_id].config.transmission.interval_ms;
+        let template = BeaconConfigTemplate { transmission_interval_ms: 7000, ..Default::default() };
+        let report = manager.apply_template_to_beacons(vec![beacon_id], template).await.unwrap();
+        assert_eq!(report.total_attempted, 1);
+        let config = &manager.get_fleet().beacons[&beacon_id].config;
+        if report.successful_updates == [beacon_id] {
+            assert!(report.failed_updates.is_empty());
+            assert_eq!(config.transmission.interval_ms, 7000);
+        } else {
+            assert_eq!(report.failed_updates, [(beacon_id, "Simulated network failure".to_string())]);
+            assert_eq!(config.transmission.interval_ms, before);
+        }
+        assert_eq!(config.hardware.transducer_depth_m, 12.0);
+        
+        // An invalid configuration is refused before it is sent
+        let template = BeaconConfigTemplate { transmission_interval_ms: 10, ..Default::default() };
+        let report = manager.apply_template_to_beacons(vec![beacon_id], template).await.unwrap();
+        assert_eq!(report.failed_updates, [(beacon_id, "New configuration validation failed".to_string())]);
+    }
+    
+    /// The JSON sample under `heading` in DEPLOYMENT.md
+    fn documented_sample(heading: &str) -> &'static str {
+        let section = include_str!("../DEPLOYMENT.md").split_once(heading).unwrap().1;
+        section.split_once("```json").unwrap().1.split_once("```").unwrap().0
+    }
+    
+    #[tokio::test]
+    async fn documented_samples_give_valid_configurations() {
+        let mut site: DeploymentSite =
+            serde_json::from_str(documented_sample("### Site Configuration Format")).unwrap();
+        site.deployment_type = serde_json::from_str(documented_sample("### Anchored Beacons")).unwrap();
+        let template: BeaconConfigTemplate =
+            serde_json::from_str(documented_sample("### Configuration Template Format")).unwrap();
+        // The document says that it shows the default values
+        let json = |template: &BeaconConfigTemplate| serde_json::to_value(template).unwrap();
+        assert_eq!(json(&template), json(&BeaconConfigTemplate::default()));
+        
+        let dir = tempfile::tempdir().unwrap();
+        let deployments = ConfigGenerator::with_template(template)
+            .generate_deployment_configs(&site, 1, dir.path())
+            .await
+            .unwrap();
+        let path = dir.path().join(format!("beacon_{}.toml", deployments[0].beacon_id));
+        let config = ConfigManager::new(path).load_config().await.unwrap();
+        validate_config(&config).unwrap();
+        assert_eq!(config.hardware.transducer_depth_m, 5.0);
+        assert_eq!(config.transmission.message_version, MessageVersion::V4);
+    }
+    
+    // Regression: templates were read and then ignored.
+    #[tokio::test]
+    async fn template_settings_reach_the_generated_configuration() {
+        let mut template = BeaconConfigTemplate { transmission_interval_ms: 7000, ..Default::default() };
+        template.message_version = MessageVersion::V3;
+        template.gps_config.min_satellite_count = 6;
+        template.power_config.monitoring_interval_s = 45;
+        template.communication_config.max_retry_attempts = 7;
+        template.emergency_config.emergency_interval_ms = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigGenerator::with_template(template.clone())
+            .generate_deployment_configs(&site(DeploymentType::Surface), 1, dir.path())
+            .await
+            .unwrap()
+            .remove(0)
+            .config;
+        assert_eq!(config.transmission.interval_ms, 7000);
+        assert_eq!(config.transmission.message_version, MessageVersion::V3);
+        assert_eq!(config.gps.min_satellite_count, 6);
+        assert_eq!(config.power.monitoring_interval_s, 45);
+        assert_eq!(config.communication.max_retry_attempts, 7);
+        assert_eq!(config.emergency.emergency_interval_ms, 2000);
+        
+        // A bad value is refused before anything is written
+        template.transmission_interval_ms = 10;
+        let bad = dir.path().join("bad");
+        let error = ConfigGenerator::with_template(template)
+            .generate_deployment_configs(&site(DeploymentType::Surface), 1, &bad)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Transmission interval too short: 10ms"), "{error:#}");
+        assert_eq!(std::fs::read_dir(&bad).unwrap().count(), 0);
+    }
 }

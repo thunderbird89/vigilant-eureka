@@ -33,7 +33,8 @@ pub struct BeaconConfig {
 pub struct TransmissionConfig {
     /// Transmission interval in milliseconds (1000-10000)
     pub interval_ms: u32,
-    /// Message format version (V1, V2, V3)
+    /// Message format version (V1, V2, V3, V4). V2 cannot be used for positioning:
+    /// its timestamp has a 1 s step.
     pub message_version: MessageVersion,
     /// Transmission power level (0-255)
     pub power_level: u8,
@@ -53,6 +54,7 @@ pub enum MessageVersion {
     V1,
     V2,
     V3, // New version with UUID support
+    V4, // V3 with a microsecond transmission timestamp
 }
 
 /// GPS configuration parameters
@@ -216,6 +218,11 @@ pub struct EmergencyShutdownConfig {
 /// Hardware-specific configuration for ESP01-class devices
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareConfig {
+    /// Depth of the acoustic transducer below the water surface in metres (0-100).
+    /// Broadcast as the depth of the beacon. GPS altitude is no substitute: it is
+    /// relative to the ellipsoid, not to the water, and tens of metres off.
+    #[serde(default)]
+    pub transducer_depth_m: f64,
     /// GPIO pin assignments
     pub gpio_pins: GpioPinConfig,
     /// SPI configuration
@@ -404,7 +411,7 @@ impl Default for TransmissionConfig {
     fn default() -> Self {
         Self {
             interval_ms: 3000,
-            message_version: MessageVersion::V2,
+            message_version: MessageVersion::V4,
             power_level: 200,
             max_retries: 3,
             retry_delay_ms: 1000,
@@ -541,6 +548,7 @@ impl Default for EmergencyShutdownConfig {
 impl Default for HardwareConfig {
     fn default() -> Self {
         Self {
+            transducer_depth_m: 0.0,
             gpio_pins: GpioPinConfig::default(),
             spi_config: SpiConfig::default(),
             i2c_config: I2cConfig::default(),
@@ -1099,6 +1107,10 @@ impl EmergencyShutdownConfig {
 impl HardwareConfig {
     pub fn validate(&self) -> Result<()> {
         let mut errors = Vec::new();
+
+        if !(0.0..=100.0).contains(&self.transducer_depth_m) {
+            errors.push(format!("Transducer depth {}m outside valid range (0-100m)", self.transducer_depth_m));
+        }
 
         // Validate GPIO pins
         if let Err(e) = self.gpio_pins.validate() {
@@ -2161,6 +2173,19 @@ impl ConfigTemplates {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn transducer_depth_is_validated_and_optional_in_files() {
+        for (depth, valid) in [(0.0, true), (100.0, true), (-1.0, false), (100.1, false), (f64::NAN, false)] {
+            let config = HardwareConfig { transducer_depth_m: depth, ..HardwareConfig::default() };
+            assert_eq!(config.validate().is_ok(), valid, "{depth}");
+        }
+        // Files written before the field existed still load
+        let mut json = serde_json::to_value(HardwareConfig::default()).unwrap();
+        json.as_object_mut().unwrap().remove("transducer_depth_m");
+        let config: HardwareConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.transducer_depth_m, 0.0);
+    }
 
     #[test]
     fn test_beacon_config_creation() {

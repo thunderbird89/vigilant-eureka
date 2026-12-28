@@ -137,7 +137,7 @@ try {
     Write-Host "Test 9: Validating individual configurations..." -ForegroundColor Yellow
     $ConfigFiles = Get-ChildItem -Path $ConfigDir -Filter "beacon_*.toml"
     foreach ($configFile in $ConfigFiles) {
-        & ".\target\release\beacon.exe" validate-config --config $configFile.FullName
+        & ".\target\release\beacon.exe" --config $configFile.FullName validate-config
         if ($LASTEXITCODE -ne 0) {
             throw "Configuration validation failed for $($configFile.Name)"
         }
@@ -149,7 +149,7 @@ try {
     $TestConfigFile = $ConfigFiles[0].FullName
     
     # Test status command
-    & ".\target\release\beacon.exe" status --config $TestConfigFile --detailed
+    & ".\target\release\beacon.exe" --config $TestConfigFile status --detailed
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Status command failed (expected with mock hardware)"
     } else {
@@ -157,7 +157,7 @@ try {
     }
     
     # Test diagnostic command
-    & ".\target\release\beacon.exe" diagnostic --config $TestConfigFile --all
+    & ".\target\release\beacon.exe" --config $TestConfigFile diagnostic --all
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Diagnostic command failed (expected with mock hardware)"
     } else {

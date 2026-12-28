@@ -62,7 +62,7 @@ beacon_id = "12345678-1234-5678-9abc-123456789abc"
 [transmission]
 interval_ms = 5000
 power_level = 80
-message_version = "V3"
+message_version = "V4"
 retry_attempts = 3
 
 [gps]
@@ -104,12 +104,19 @@ Edit the configuration file to match your deployment requirements:
 ./target/release/beacon config update power.low_battery_threshold_percent 25.0
 ```
 
+### Transducer Depth
+
+Set `transducer_depth_m` in the `[hardware]` section to the depth of the acoustic transducer below the
+surface, as shown below. The beacon broadcasts it as its depth. With a wrong value all receivers compute
+wrong positions, and nothing warns if it was left at the default of 0.
+
 ### Hardware-Specific Settings
 
 Edit the `[hardware]` section in your configuration file:
 
 ```toml
 [hardware]
+transducer_depth_m = 1.5  # set to the real depth
 power_management_enabled = true
 watchdog_enabled = true
 watchdog_timeout_s = 60
@@ -254,9 +261,8 @@ Test that your beacon is compatible with receiver systems:
 # Test message format compatibility
 ./target/release/beacon test-receiver-integration --config my-beacon.toml --duration 60
 
-# Check message parsing
-cd receiver
-cargo run -- --config test-config.json --test-mode --duration 60
+# Check the receiver against simulated beacons, see docs/virtual-receiver-integration.md
+cargo test -p receiver --test emulator_end_to_end
 ```
 
 ## Common Issues and Solutions

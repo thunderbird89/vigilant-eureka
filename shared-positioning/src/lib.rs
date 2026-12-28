@@ -4,6 +4,7 @@
 pub mod message_parser;
 pub mod transceiver_interface;
 pub mod coordinate_system;
+pub mod geodesy;
 pub mod error_handling;
 pub mod config;
 pub mod beacon_config;
@@ -23,7 +24,7 @@ pub mod emergency_beacon;
 pub use message_parser::{
     MessageParser, MessageBuilder, AnchorMessage, GeodeticPosition, 
     MessageParseError, MessageVersion, RawMessage, MessageValidator,
-    ValidationResult, ValidationStats
+    ValidationResult, ValidationStats, anchor_id_from_uuid, unix_time_us
 };
 pub use transceiver_interface::{
     TransceiverInterface, CommError, TransceiverStatus, TransceiverConfig, 
@@ -100,7 +101,7 @@ pub use reliability_monitor::{
     ReliabilityError, HealthTrend, ThresholdViolation as ReliabilityThresholdViolation
 };
 pub use virtual_communication::{
-    VirtualMessage, IpcMessage
+    VirtualMessage, IpcMessage, FrameDecoder, FrameError, encode_frame
 };
 pub use watchdog_timer::{
     WatchdogTimer, WatchdogConfig, WatchdogEvent, WatchdogStats, ComponentWatchdogHealth, WatchdogError

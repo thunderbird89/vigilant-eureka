@@ -1,31 +1,12 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
-use std::time::{Duration, SystemTime};
-use uuid::Uuid;
 
-use beacon::{BeaconController, BeaconConfig, MessageVersion, EmergencyConfig};
-use shared_positioning::{
-    GpsConfig, PowerConfig, CommunicationConfig, MockGpsManager, MockPowerManager,
-    MockCommunicationManager, MockTransceiverInterface, PowerOperationMode, BatteryStatus,
-    PowerManager, GpsManager, CommunicationManager, TransceiverInterface
-};
+use shared_positioning::{PowerConfig, PowerManager, PowerOperationMode};
 
-fn create_test_beacon() -> BeaconController<MockGpsManager, MockPowerManager, MockCommunicationManager, MockTransceiverInterface> {
-    let config = BeaconConfig {
-        beacon_id: Uuid::new_v4(),
-        transmission_interval_ms: 5000,
-        message_version: MessageVersion::V3,
-        gps_config: GpsConfig::default(),
-        power_config: PowerConfig::default(),
-        communication_config: CommunicationConfig::default(),
-        emergency_config: EmergencyConfig::default(),
-    };
-    
-    let gps_manager = MockGpsManager::with_test_positions(config.gps_config.clone()).unwrap();
-    let power_manager = MockPowerManager::new();
-    let comm_manager = MockCommunicationManager::new();
-    let transceiver = MockTransceiverInterface::new();
-    
-    BeaconController::new(config, gps_manager, power_manager, comm_manager, transceiver).unwrap()
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+fn create_test_beacon() -> common::TestBeacon {
+    common::create_beacon(common::test_config())
 }
 
 fn benchmark_power_mode_transitions(c: &mut Criterion) {
@@ -45,7 +26,7 @@ fn benchmark_power_mode_transitions(c: &mut Criterion) {
             |b, mode| {
                 let mut beacon = create_test_beacon();
                 b.iter(|| {
-                    black_box(beacon.power_manager.set_power_mode(mode.clone()).unwrap());
+                    beacon.power_manager.set_power_mode(mode.clone()).unwrap();
                 });
             },
         );
@@ -129,7 +110,7 @@ fn benchmark_emergency_power_scenarios(c: &mut Criterion) {
     group.bench_function("prepare_emergency_shutdown", |b| {
         let mut beacon = create_test_beacon();
         b.iter(|| {
-            black_box(beacon.power_manager.prepare_emergency_shutdown().unwrap());
+            beacon.power_manager.prepare_emergency_shutdown().unwrap();
         });
     });
     
@@ -167,7 +148,7 @@ fn benchmark_power_configuration_updates(c: &mut Criterion) {
         };
         
         b.iter(|| {
-            black_box(beacon.power_manager.configure_power_thresholds(new_config.clone()).unwrap());
+            beacon.power_manager.configure_power_thresholds(new_config.clone()).unwrap();
         });
     });
     
@@ -178,7 +159,7 @@ fn benchmark_continuous_power_monitoring(c: &mut Criterion) {
     let mut group = c.benchmark_group("continuous_monitoring");
     
     group.bench_function("power_monitoring_cycle", |b| {
-        let mut beacon = create_test_beacon();
+        let beacon = create_test_beacon();
         b.iter(|| {
             // Simulate a complete power monitoring cycle
             let _status = black_box(beacon.power_manager.get_battery_status().unwrap());

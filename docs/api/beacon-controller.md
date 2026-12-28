@@ -34,13 +34,25 @@ where
         transceiver: T,
     ) -> Result<Self, BeaconError>
     
-    pub fn start(&mut self) -> Result<(), BeaconError>
+    pub fn start(&mut self) -> Result<(), BeaconError>      // returns at once
+    pub fn run_cycle(&mut self) -> Result<(), BeaconError>  // call it periodically
     pub fn stop(&mut self) -> Result<(), BeaconError>
     pub fn get_status(&self) -> BeaconStatus
     pub fn update_configuration(&mut self, config: BeaconConfig) -> Result<(), BeaconError>
     pub fn handle_emergency(&mut self, emergency_type: EmergencyType) -> Result<(), BeaconError>
 }
 ```
+
+`start()` does not block. It prepares the subsystems and returns; the GPS updates, broadcasts and checks
+happen in `run_cycle()`, which the caller has to invoke in a loop.
+
+**Broadcast position.** Latitude and longitude come from GPS. The depth is
+`hardware.transducer_depth_m` of the [configuration](../configuration/beacon-configuration.md#hardware-configuration),
+never the GPS altitude. Position messages use the configured format (V4 by default) with the time taken
+directly before transmission. Without a GPS fix no position is transmitted.
+
+> **Known limitation**: after losing GPS the beacon keeps broadcasting its last known position;
+> `gps.max_fix_age_s` is not enforced yet. A beacon that drifts in the meantime misleads receivers.
 
 ### Generic Type Parameters
 
@@ -84,6 +96,10 @@ let mut beacon = BeaconController::new(
 )?;
 
 beacon.start()?;
+while running {
+    beacon.run_cycle()?;
+    std::thread::sleep(Duration::from_millis(100));
+}
 ```
 
 ## Configuration Management
@@ -496,7 +512,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         transmission_config: TransmissionConfig {
             interval_ms: 5000,
             power_level: 80,
-            message_version: MessageVersion::V3,
+            message_version: MessageVersion::V4,
             retry_attempts: 3,
         },
         gps_config: GpsConfig {
@@ -538,6 +554,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             emergency_contacts: vec!["emergency@example.com".to_string()],
         },
         hardware_config: HardwareConfig {
+            transducer_depth_m: 1.5, // broadcast as the depth of the beacon
             gpio_pin_mapping: default_gpio_mapping(),
             spi_config: default_spi_config(),
             i2c_config: default_i2c_config(),
@@ -579,8 +596,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     beacon.start()?;
     println!("Beacon started successfully");
     
-    // Main monitoring loop
+    // Main loop
     loop {
+        beacon.run_cycle()?;
         let status = beacon.get_status();
         
         // Check operational state
@@ -631,8 +649,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         
-        // Sleep before next status check
-        std::thread::sleep(Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 ```

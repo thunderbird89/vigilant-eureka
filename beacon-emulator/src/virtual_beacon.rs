@@ -7,7 +7,9 @@ use shared_positioning::{
     BeaconConfig,
     GeodeticPosition,
     MessageBuilder,
-    MessageVersion,
+    BeaconMessageVersion,
+    anchor_id_from_uuid,
+    unix_time_us,
 };
 use crate::{
     EmulatorError, 
@@ -137,6 +139,7 @@ impl VirtualBeacon {
         if self.is_running {
             return Err(EmulatorError::ConfigError("Beacon is already running".to_string()));
         }
+        Self::check_interval(&self.config)?;
         
         self.is_running = true;
         self.start_time = Some(SystemTime::now());
@@ -202,6 +205,7 @@ impl VirtualBeacon {
         MovementPatternValidator::validate_position(new_position)?;
         
         self.position = new_position;
+        self.initial_position = new_position;
         
         if let Some(control_tx) = &self.control_tx {
             control_tx.send(BeaconControl::UpdatePosition(new_position))
@@ -226,8 +230,17 @@ impl VirtualBeacon {
         Ok(())
     }
     
+    /// The timer of the transmission task panics on an interval of 0.
+    pub(crate) fn check_interval(config: &BeaconConfig) -> Result<(), EmulatorError> {
+        if config.transmission.interval_ms == 0 {
+            return Err(EmulatorError::ConfigError("Transmission interval must not be 0".to_string()));
+        }
+        Ok(())
+    }
+    
     /// Update beacon configuration
     pub fn update_config(&mut self, new_config: BeaconConfig) -> Result<(), EmulatorError> {
+        Self::check_interval(&new_config)?;
         self.config = new_config.clone();
         
         if let Some(control_tx) = &self.control_tx {
@@ -243,7 +256,7 @@ impl VirtualBeacon {
         id: Uuid,
         mut config: BeaconConfig,
         mut position: GeodeticPosition,
-        initial_position: GeodeticPosition,
+        mut initial_position: GeodeticPosition,
         mut movement_pattern: MovementPattern,
         virtual_channel: VirtualChannel,
         message_builder: MessageBuilder,
@@ -257,6 +270,7 @@ impl VirtualBeacon {
             config.transmission.interval_ms as u64
         ));
         let loop_start_time = SystemTime::now();
+        let mut last_move = tokio::time::Instant::now();
         
         loop {
             tokio::select! {
@@ -268,6 +282,7 @@ impl VirtualBeacon {
                         }
                         Some(BeaconControl::UpdatePosition(new_position)) => {
                             position = new_position;
+                            initial_position = new_position;
                         }
                         Some(BeaconControl::UpdateMovementPattern(new_pattern)) => {
                             movement_pattern = new_pattern;
@@ -286,13 +301,14 @@ impl VirtualBeacon {
                 // Handle transmission timing
                 _ = transmission_interval.tick() => {
                     // Update position based on movement pattern
+                    let time_delta_s = last_move.elapsed().as_secs_f64();
+                    last_move = tokio::time::Instant::now();
                     position = Self::update_position_from_movement(
                         position,
                         initial_position,
                         &movement_pattern,
                         loop_start_time,
-                        config.transmission.interval_ms as u64,
-                        stats.messages_sent,
+                        time_delta_s,
                     );
                     
                     // Build and transmit message
@@ -370,48 +386,33 @@ impl VirtualBeacon {
                 }
             }
         }
-        // Determine message version from config
-        let message_version = match config.transmission.message_version {
-            shared_positioning::BeaconMessageVersion::V1 => MessageVersion::V1,
-            shared_positioning::BeaconMessageVersion::V2 => MessageVersion::V2,
-            shared_positioning::BeaconMessageVersion::V3 => MessageVersion::V3,
-        };
-        
-        // Build message based on version
-        let message_data = match message_version {
-            MessageVersion::V1 => {
-                message_builder.build_v1_message_with_uuid(
-                    beacon_id,
-                    position,
-                    255, // Full signal quality for virtual beacons
-                    sequence_number,
-                ).map_err(|e| EmulatorError::MessageBuildError(e.to_string()))?
+        // The one instant of transmission: the message carries it at the resolution of
+        // its format, the emulator needs it exactly to model the travel time
+        let transmit_time_us = unix_time_us();
+        let quality = 255; // Full signal quality for virtual beacons
+        let short_id = anchor_id_from_uuid(&beacon_id);
+        let message_data = match config.transmission.message_version {
+            BeaconMessageVersion::V1 => {
+                message_builder.build_v1_message_at(short_id, position, quality, sequence_number, transmit_time_us)
             }
-            MessageVersion::V2 => {
-                message_builder.build_v2_message_with_uuid(
-                    beacon_id,
-                    position,
-                    255,
-                    sequence_number,
-                ).map_err(|e| EmulatorError::MessageBuildError(e.to_string()))?
+            BeaconMessageVersion::V2 => {
+                message_builder.build_v2_message_at(short_id, position, quality, sequence_number, transmit_time_us)
             }
-            MessageVersion::V3 => {
-                message_builder.build_v3_message(
-                    beacon_id,
-                    position,
-                    255,
-                    sequence_number,
-                ).map_err(|e| EmulatorError::MessageBuildError(e.to_string()))?
+            BeaconMessageVersion::V3 => {
+                message_builder.build_v3_message_at(beacon_id, position, quality, sequence_number, transmit_time_us)
             }
-        };
+            BeaconMessageVersion::V4 => {
+                message_builder.build_v4_message(beacon_id, position, quality, sequence_number, transmit_time_us)
+            }
+        }.map_err(|e| EmulatorError::MessageBuildError(e.to_string()))?;
         
         // Create virtual message
         let virtual_message = VirtualMessage {
             beacon_id,
-            timestamp: SystemTime::now(),
+            timestamp: UNIX_EPOCH + Duration::from_micros(transmit_time_us),
             position,
             message_data,
-            signal_quality: 255,
+            signal_quality: quality,
         };
         
         // Transmit to virtual channel
@@ -444,16 +445,13 @@ impl VirtualBeacon {
         initial_position: GeodeticPosition,
         movement_pattern: &MovementPattern,
         loop_start_time: SystemTime,
-        transmission_interval_ms: u64,
-        _message_count: u64,
+        time_delta_s: f64,
     ) -> GeodeticPosition {
         // Validate current position
         if let Err(_) = MovementPatternValidator::validate_position(current_position) {
             // If position is invalid, return current position without movement
             return current_position;
         }
-        
-        let time_delta_s = transmission_interval_ms as f64 / 1000.0;
         
         // Validate time delta
         if let Err(_) = MovementPatternValidator::validate_time_delta(time_delta_s) {
@@ -742,6 +740,83 @@ mod tests {
         assert!(message_count > 0, "Channel should have logged messages");
     }
 
+    async fn first_message(version: BeaconMessageVersion, position: GeodeticPosition) -> VirtualMessage {
+        let mut config = create_test_beacon_config();
+        config.transmission.message_version = version;
+        let channel = VirtualChannel::new("test_channel");
+        let mut receiver = channel.subscribe();
+        let mut beacon = VirtualBeacon::new(Uuid::from_u128(77), config, position, channel).unwrap();
+        beacon.start().await.unwrap();
+        tokio::time::timeout(TokioDuration::from_secs(10), receiver.recv()).await
+            .expect("no transmission").unwrap()
+    }
+
+    // Regression: the message and the emulator used two different instants.
+    #[tokio::test]
+    async fn message_and_emulator_agree_on_the_transmission_time() {
+        for (version, number) in [
+            (BeaconMessageVersion::V1, 1),
+            (BeaconMessageVersion::V2, 2),
+            (BeaconMessageVersion::V3, 3),
+            (BeaconMessageVersion::V4, 4),
+        ] {
+            let before_us = unix_time_us();
+            let sent = first_message(version, create_test_position()).await;
+            let sent_us = sent.timestamp.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+            assert!((before_us..=unix_time_us()).contains(&sent_us));
+
+            let parsed = shared_positioning::MessageParser::new().parse_message(&shared_positioning::RawMessage {
+                data: sent.message_data,
+                received_at_us: unix_time_us(),
+                transceiver_id: 0,
+                signal_strength: Some(sent.signal_quality),
+            }).unwrap();
+            assert_eq!(parsed.message_version, number);
+            // The message holds the same instant, cut to the resolution of its format
+            let resolution_us = parsed.timestamp_resolution_us();
+            assert_eq!(parsed.timestamp_us, sent_us / resolution_us * resolution_us);
+        }
+    }
+
+    #[tokio::test]
+    async fn movement_starts_at_the_configured_position() {
+        let position = create_test_position();
+        let channel = VirtualChannel::new("test_channel");
+        let mut receiver = channel.subscribe();
+        let mut beacon =
+            VirtualBeacon::new(Uuid::new_v4(), create_test_beacon_config(), position, channel).unwrap();
+        beacon.set_movement_pattern(MovementPattern::Linear { speed_m_per_s: 1.0, bearing_deg: 0.0 }).unwrap();
+        beacon.start().await.unwrap();
+        let sent = tokio::time::timeout(TokioDuration::from_secs(10), receiver.recv()).await.unwrap().unwrap();
+        // 1 m/s: up to 1 s of scheduling delay. The whole 3 s interval used to be applied.
+        assert!(shared_positioning::geodesy::slant_range_m(&position, &sent.position) < 1.0);
+    }
+
+    // Regression: a circling beacon returned to its old circle after a position update.
+    #[tokio::test]
+    async fn position_update_moves_the_circle() {
+        let channel = VirtualChannel::new("test_channel");
+        let mut receiver = channel.subscribe();
+        let mut config = create_test_beacon_config();
+        config.transmission.interval_ms = 20;
+        let mut beacon =
+            VirtualBeacon::new(Uuid::new_v4(), config, create_test_position(), channel).unwrap();
+        beacon.set_movement_pattern(MovementPattern::Circular { radius_m: 50.0, period_s: 60.0 }).unwrap();
+        beacon.start().await.unwrap();
+        let center = GeodeticPosition { latitude: 33.0, longitude: 46.0, depth: 15.0 };
+        beacon.update_position(center).unwrap();
+
+        tokio::time::timeout(TokioDuration::from_secs(10), async {
+            // Skip what was sent before the update took effect
+            while receiver.recv().await.unwrap().position.depth != center.depth {}
+            for _ in 0..3 {
+                let position = receiver.recv().await.unwrap().position;
+                let radius = shared_positioning::geodesy::slant_range_m(&center, &position);
+                assert!((radius - 50.0).abs() < 0.1, "{radius} m from the new center");
+            }
+        }).await.expect("the update never took effect");
+    }
+
     #[tokio::test]
     async fn test_virtual_beacon_statistics_tracking() {
         let beacon_id = Uuid::new_v4();
@@ -797,8 +872,7 @@ mod tests {
             current_pos,
             &MovementPattern::Stationary,
             std::time::SystemTime::now(),
-            1000, // 1 second interval
-            0,
+            1.0,
         );
         
         assert_eq!(updated_pos.latitude, current_pos.latitude);
@@ -816,8 +890,7 @@ mod tests {
             current_pos,
             &linear_pattern,
             std::time::SystemTime::now(),
-            1000, // 1 second interval
-            0,
+            1.0,
         );
         
         // Should move north (increase latitude)

@@ -4,7 +4,7 @@
 //! scenario management operations.
 
 use beacon_emulator::*;
-use beacon_emulator::cli::{Cli, EmulatorCommand, MessageVersion, ListFormat, ConfigFormat as CliConfigFormat};
+use beacon_emulator::cli::{EmulatorCommand, ListFormat, ConfigFormat as CliConfigFormat};
 use shared_positioning::GeodeticPosition;
 use tokio::time::{sleep, Duration};
 use tempfile::TempDir;
@@ -31,20 +31,6 @@ mod cli_test_utils {
         (manager, temp_dir)
     }
     
-    pub fn create_test_cli_args() -> Cli {
-        Cli {
-            channel: "test_channel".to_string(),
-            log_level: "info".to_string(),
-            state_file: None,
-            ipc_port: 8765,
-            command: EmulatorCommand::List {
-                detailed: false,
-                running_only: false,
-                format: ListFormat::Table,
-            },
-        }
-    }
-    
     /// Simulate CLI argument parsing for create command
     pub fn create_beacon_command(
         lat: f64,
@@ -59,8 +45,8 @@ mod cli_test_utils {
             lon,
             depth,
             config: None,
-            interval: 5000,
-            version: MessageVersion::V3,
+            interval: None,
+            version: None,
             movement: movement.unwrap_or(MovementPattern::Stationary),
             start,
         }
@@ -865,8 +851,8 @@ mod config_workflow_tests {
             lon: position.longitude,
             depth: position.depth,
             config: Some(config_path.clone()),
-            interval: 5000,
-            version: MessageVersion::V3,
+            interval: None,
+            version: None,
             movement: MovementPattern::Stationary,
             start: false,
         };
@@ -1040,10 +1026,11 @@ mod daemon_workflow_tests {
             status_interval: 5,
             auto_start: true,
             background: false,
+            sound_speed: 1500.0,
         };
         
         match daemon_cmd {
-            EmulatorCommand::Daemon { status_interval: _, auto_start, background: _ } => {
+            EmulatorCommand::Daemon { status_interval: _, auto_start, background: _, sound_speed: _ } => {
                 if auto_start {
                     // Auto-start all beacons marked as intended-running
                     // In this test, we'll start all existing beacons
@@ -1090,10 +1077,11 @@ mod daemon_workflow_tests {
             status_interval: 1,
             auto_start: true,
             background: true,
+            sound_speed: 1500.0,
         };
         
         match daemon_cmd {
-            EmulatorCommand::Daemon { status_interval: _, auto_start, background: _ } => {
+            EmulatorCommand::Daemon { status_interval: _, auto_start, background: _, sound_speed: _ } => {
                 if auto_start {
                     manager.start_all_beacons().await.unwrap();
                 }

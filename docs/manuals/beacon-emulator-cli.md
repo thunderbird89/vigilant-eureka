@@ -36,8 +36,8 @@ All commands support these global options:
 
 - `--channel <name>`: Virtual communication channel name (default: "default")
 - `--log-level <level>`: Logging verbosity (trace, debug, info, warn, error)
-- `--state-file <path>`: Custom path for persistent state file
-- `--ipc-port <port>`: Port for IPC server (default: 8765)
+- `--state-file <path>`: Custom path for persistent state file (default: `data/emulator_state.json` in the current directory). It also selects the daemon, see [daemon](#daemon)
+- `--ipc-port <port>`: Port for IPC server (default: 8765). With 0 the system picks a free port, which the daemon prints
 - `--quiet`: Suppress non-essential output for automation
 - `--non-interactive`: Skip all prompts, use defaults
 - `--automation-mode`: Use specific exit codes for automation
@@ -74,8 +74,8 @@ beacon-emulator create [OPTIONS] --lat <LAT> --lon <LON>
 - `--lon <degrees>`: Longitude coordinate in decimal degrees (-180 to 180)
 - `--depth <meters>`: Depth below surface in meters (default: 0.0, range: 0-11000)
 - `--config <path>`: TOML configuration file path
-- `--interval <ms>`: Message transmission interval (default: 5000, range: 100-300000)
-- `--version <version>`: Message protocol version (V1, V2, V3, default: V3)
+- `--interval <ms>`: Message transmission interval (default: from `--config`, else 5000, range: 100-300000)
+- `--version <version>`: Message protocol version, `v1` to `v4` (default: from `--config`, else `v4`). Receivers cannot compute a position from `v2`, see [message formats](../integration/receiver-integration.md#message-format-compatibility)
 - `--movement <pattern>`: Movement pattern (default: stationary)
 - `--start`: Start beacon transmission immediately
 
@@ -190,7 +190,7 @@ beacon-emulator update <BEACON_ID> [OPTIONS]
 
 **Options:**
 - `--position <lat,lon,depth>`: New position coordinates
-- `--interval <ms>`: New transmission interval in milliseconds
+- `--interval <ms>`: New transmission interval in milliseconds (range: 100-300000)
 - `--movement <pattern>`: New movement pattern
 - `--restart`: Restart beacon to apply changes
 
@@ -244,16 +244,16 @@ beacon-emulator scenario <SCENARIO_TYPE> [OPTIONS]
 - `grid`: N beacons in rectangular grid
 
 **Options:**
-- `--count <n>`: Number of beacons in scenario (default: 4)
+- `--count <n>`: Number of beacons in scenario (default: 4). `triangle` needs `--count 3`
 - `--spacing <meters>`: Distance between adjacent beacons (default: 100.0)
 - `--center <lat,lon,depth>`: Center point of arrangement (default: 32.123,45.476,10.0)
 - `--start-all`: Start all created beacons immediately
-- `--interval <ms>`: Transmission interval for all beacons (default: 5000)
+- `--interval <ms>`: Transmission interval for all beacons (default: 5000, range: 100-300000)
 
 **Examples:**
 ```bash
 # Create triangular scenario with 100m spacing
-beacon-emulator scenario triangle --spacing 100
+beacon-emulator scenario triangle --count 3 --spacing 100
 
 # Create line of 5 beacons with custom center
 beacon-emulator scenario line --count 5 --spacing 50 \
@@ -322,14 +322,19 @@ beacon-emulator export --output full.json --all-time --include-messages
 
 Run the emulator in daemon mode to keep beacons actively transmitting.
 
+Each state file has at most one daemon. Other commands go to the daemon that uses the same state file,
+so run them in the directory of the daemon or give both the same `--state-file`. To run several
+daemons, give each its own `--state-file` and `--ipc-port`.
+
 ```bash
 beacon-emulator daemon [OPTIONS]
 ```
 
 **Options:**
-- `--status-interval <seconds>`: Status update interval (default: 30)
-- `--auto-start`: Automatically start all beacons marked as intended-running
+- `--status-interval <seconds>`: Status update interval (default: 30, at least 1)
+- `--auto-start`: Start all beacons. Those that were running when the state was saved start without it
 - `--background`: Run in background mode with minimal output
+- `--sound-speed <m/s>`: Sound speed used to model the travel time to receivers that state their position (default: 1500, range: 1400-1600)
 
 **Examples:**
 ```bash
@@ -488,7 +493,7 @@ Beacon configurations can be loaded from TOML, JSON, or YAML files:
 [beacon]
 id = "550e8400-e29b-41d4-a716-446655440000"
 transmission_interval_ms = 5000
-message_version = "V3"
+message_version = "V4"
 
 [position]
 latitude = 32.123456
@@ -553,7 +558,7 @@ Beacon moves randomly with maximum speed constraint.
 ### Triangle Scenario
 Creates 3 beacons in equilateral triangle formation:
 ```bash
-beacon-emulator scenario triangle --spacing 100 --center 32.0,45.0,10.0
+beacon-emulator scenario triangle --count 3 --spacing 100 --center 32.0,45.0,10.0
 ```
 
 ### Square Scenario
@@ -681,7 +686,7 @@ When `--automation-mode` is enabled:
 ### Basic Testing Workflow
 ```bash
 # 1. Create test scenario
-beacon-emulator scenario triangle --spacing 100 --start-all
+beacon-emulator scenario triangle --count 3 --spacing 100 --start-all
 
 # 2. Start daemon mode
 beacon-emulator daemon --background &
@@ -711,12 +716,12 @@ beacon-emulator daemon --status-interval 5
 ### Integration Testing
 ```bash
 # Start emulator on specific channel
-beacon-emulator --channel integration_test create \
-               --lat 32.0 --lon 45.0 --start
+beacon-emulator --channel integration_test scenario square --spacing 150 \
+               --center 32.0,45.0,10.0 --interval 1000 --start-all
+beacon-emulator --channel integration_test daemon --auto-start --background &
 
 # Start virtual receiver on same channel
-cd receiver
-cargo run -- virtual --channel integration_test
+cargo run -p receiver -- virtual --channel integration_test --sim-position 32.0002,45.0002,30 --depth 30
 
 # Monitor both systems
 beacon-emulator --channel integration_test monitor

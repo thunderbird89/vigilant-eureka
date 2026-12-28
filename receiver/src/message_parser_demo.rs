@@ -55,7 +55,7 @@ fn test_v1_message_parsing(parser: &mut MessageParser, validator: &mut MessageVa
     
     let raw_message = RawMessage {
         data,
-        timestamp_received: current_time,
+        received_at_us: current_time * 1000,
         transceiver_id: 1,
         signal_strength: Some(220),
     };
@@ -113,7 +113,7 @@ fn test_v2_message_parsing(parser: &mut MessageParser, validator: &mut MessageVa
     
     let raw_message = RawMessage {
         data,
-        timestamp_received: current_time,
+        received_at_us: current_time * 1000,
         transceiver_id: 2,
         signal_strength: Some(210),
     };
@@ -147,7 +147,7 @@ fn test_error_handling(parser: &mut MessageParser) {
     // Test 1: Invalid message length
     let short_message = RawMessage {
         data: vec![1, 2, 3], // Too short
-        timestamp_received: 1704067200000,
+        received_at_us: 1_704_067_200_000_000,
         transceiver_id: 1,
         signal_strength: Some(200),
     };
@@ -163,7 +163,7 @@ fn test_error_handling(parser: &mut MessageParser) {
     let invalid_version_data = vec![99u8; 36]; // Version 99 doesn't exist
     let invalid_version_message = RawMessage {
         data: invalid_version_data,
-        timestamp_received: 1704067200000,
+        received_at_us: 1_704_067_200_000_000,
         transceiver_id: 1,
         signal_strength: Some(200),
     };
@@ -189,7 +189,7 @@ fn test_error_handling(parser: &mut MessageParser) {
     
     let bad_checksum_message = RawMessage {
         data: bad_checksum_data,
-        timestamp_received: 1704067200000,
+        received_at_us: 1_704_067_200_000_000,
         transceiver_id: 1,
         signal_strength: Some(200),
     };
@@ -215,7 +215,9 @@ fn test_message_validation(validator: &mut MessageValidator) {
     
     let valid_message = AnchorMessage {
         anchor_id: 104,
+        beacon_uuid: None,
         timestamp_ms: current_time - 1000, // Recent timestamp
+        timestamp_us: (current_time - 1000) * 1000,
         position: GeodeticPosition {
             latitude: 32.123456,
             longitude: -117.654321,
@@ -234,7 +236,9 @@ fn test_message_validation(validator: &mut MessageValidator) {
     // Test 2: Low signal quality
     let low_quality_message = AnchorMessage {
         anchor_id: 105,
+        beacon_uuid: None,
         timestamp_ms: current_time - 2000,
+        timestamp_us: (current_time - 2000) * 1000,
         position: GeodeticPosition {
             latitude: 32.123456,
             longitude: -117.654321,
@@ -256,7 +260,9 @@ fn test_message_validation(validator: &mut MessageValidator) {
     // Test 3: Duplicate sequence number
     let duplicate_message = AnchorMessage {
         anchor_id: 104, // Same anchor as first test
+        beacon_uuid: None,
         timestamp_ms: current_time - 3000,
+        timestamp_us: (current_time - 3000) * 1000,
         position: GeodeticPosition {
             latitude: 32.123456,
             longitude: -117.654321,
@@ -354,7 +360,7 @@ fn display_statistics(parser: &MessageParser, validator: &MessageValidator) {
     
     // Show a sample of available information
     println!("\n  Available parser information:");
-    println!("    Parser can process V1, V2, and V3 message formats");
+    println!("    Parser can process V1, V2, V3 and V4 message formats");
     println!("    Validator can check message integrity and format compliance");
 }
 
@@ -385,7 +391,7 @@ fn create_test_v1_message(
     
     RawMessage {
         data,
-        timestamp_received: timestamp,
+        received_at_us: timestamp * 1000,
         transceiver_id: 1,
         signal_strength: Some(quality),
     }
@@ -419,7 +425,7 @@ fn create_test_v2_message(
     
     RawMessage {
         data,
-        timestamp_received: 1704067200000 + relative_timestamp as u64,
+        received_at_us: (1704067200 + relative_timestamp as u64) * 1_000_000,
         transceiver_id: 2,
         signal_strength: Some(quality),
     }

@@ -54,6 +54,7 @@ pub enum MessageVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 /// Transmission priority levels
@@ -63,15 +64,6 @@ pub enum TransmissionPriority {
     Normal = 2,
     High = 3,
     Emergency = 4,
-}
-
-/// Message compression types for bandwidth optimization
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CompressionType {
-    None,
-    LZ4,        // Fast compression for real-time
-    Deflate,    // Better compression ratio
-    Custom,     // Custom underwater-optimized compression
 }
 
 /// Underwater propagation conditions affecting transmission
@@ -106,12 +98,10 @@ impl Default for UnderwaterConditions {
 #[derive(Debug, Clone)]
 pub struct UnderwaterOptimizationStats {
     pub format_adaptations: u32,
-    pub compression_savings_bytes: u64,
     pub propagation_adjustments: u32,
     pub backoff_escalations: u32,
     pub average_signal_quality: Option<f32>,
     pub current_underwater_conditions: UnderwaterConditions,
-    pub compression_ratio: Option<f32>,
 }
 
 /// Scheduled transmission entry
@@ -128,7 +118,6 @@ pub struct ScheduledTransmission {
     pub retry_count: u32,
     pub max_retries: u32,
     pub timeout_ms: u64,
-    pub compression_type: CompressionType,
     pub adaptive_power_level: Option<u8>,
     pub underwater_optimized: bool,
 }
@@ -151,8 +140,6 @@ pub struct TransmissionConfig {
     // Underwater optimization settings
     pub underwater_optimization_enabled: bool,
     pub adaptive_format_selection: bool,
-    pub compression_enabled: bool,
-    pub default_compression_type: CompressionType,
     pub signal_quality_threshold: u8,
     pub propagation_model_enabled: bool,
     pub exponential_backoff_enabled: bool,
@@ -177,8 +164,6 @@ impl Default for TransmissionConfig {
             // Underwater optimization defaults
             underwater_optimization_enabled: true,
             adaptive_format_selection: true,
-            compression_enabled: true,
-            default_compression_type: CompressionType::LZ4,
             signal_quality_threshold: 50,
             propagation_model_enabled: true,
             exponential_backoff_enabled: true,
@@ -208,7 +193,6 @@ pub struct TransmissionStatistics {
     pub environmental_adaptations: u32,
     // Underwater optimization statistics
     pub format_adaptations: u32,
-    pub compression_savings_bytes: u64,
     pub propagation_adjustments: u32,
     pub backoff_escalations: u32,
     pub signal_quality_history: VecDeque<u8>,
@@ -299,11 +283,6 @@ impl TransmissionStatistics {
     /// Record format adaptation for underwater conditions
     pub fn record_format_adaptation(&mut self) {
         self.format_adaptations += 1;
-    }
-    
-    /// Record compression savings
-    pub fn record_compression_savings(&mut self, bytes_saved: usize) {
-        self.compression_savings_bytes += bytes_saved as u64;
     }
     
     /// Record propagation model adjustment
@@ -505,7 +484,6 @@ where
             retry_count: 0,
             max_retries: self.config.max_retry_attempts,
             timeout_ms: self.config.transmission_timeout_ms,
-            compression_type: self.config.default_compression_type,
             adaptive_power_level: None,
             underwater_optimized: self.config.underwater_optimization_enabled,
         };
@@ -647,101 +625,19 @@ where
         
         // Select format based on signal quality and underwater conditions
         let format = if signal_quality < self.config.signal_quality_threshold {
-            // Poor signal quality - use compact format
-            MessageVersion::V2
+            // Poor signal quality - use the shortest format that can still be
+            // ranged on. V2 is shorter, but its timestamp has a 1 s step.
+            MessageVersion::V1
         } else if self.underwater_conditions.acoustic_noise_db.unwrap_or(60.0) > 80.0 {
             // High noise - use robust format
             MessageVersion::V1
         } else {
-            // Good conditions - use advanced format with UUID
-            MessageVersion::V3
+            // Good conditions - use the format with UUID and microsecond timestamp
+            MessageVersion::V4
         };
         
         self.statistics.record_format_adaptation();
         Ok(format)
-    }
-    
-    /// Compress message data if compression is enabled
-    fn compress_message_data(
-        &mut self,
-        data: &[u8],
-        compression_type: CompressionType,
-    ) -> Result<Vec<u8>, TransmissionError> {
-        match compression_type {
-            CompressionType::None => Ok(data.to_vec()),
-            CompressionType::LZ4 => {
-                // Simulate LZ4 compression (in real implementation, use lz4 crate)
-                let compressed = self.simulate_lz4_compression(data);
-                let savings = data.len().saturating_sub(compressed.len());
-                self.statistics.record_compression_savings(savings);
-                Ok(compressed)
-            }
-            CompressionType::Deflate => {
-                // Simulate deflate compression (in real implementation, use flate2 crate)
-                let compressed = self.simulate_deflate_compression(data);
-                let savings = data.len().saturating_sub(compressed.len());
-                self.statistics.record_compression_savings(savings);
-                Ok(compressed)
-            }
-            CompressionType::Custom => {
-                // Custom underwater-optimized compression
-                let compressed = self.apply_underwater_compression(data)?;
-                let savings = data.len().saturating_sub(compressed.len());
-                self.statistics.record_compression_savings(savings);
-                Ok(compressed)
-            }
-        }
-    }
-    
-    /// Simulate LZ4 compression (placeholder for real implementation)
-    fn simulate_lz4_compression(&self, data: &[u8]) -> Vec<u8> {
-        // Simple simulation - reduce size by ~30% for typical beacon messages
-        let compression_ratio = 0.7;
-        let compressed_size = (data.len() as f32 * compression_ratio) as usize;
-        let mut compressed = data.to_vec();
-        compressed.truncate(compressed_size.max(data.len() / 2)); // Minimum 50% of original
-        compressed
-    }
-    
-    /// Simulate deflate compression (placeholder for real implementation)
-    fn simulate_deflate_compression(&self, data: &[u8]) -> Vec<u8> {
-        // Simple simulation - reduce size by ~40% for typical beacon messages
-        let compression_ratio = 0.6;
-        let compressed_size = (data.len() as f32 * compression_ratio) as usize;
-        let mut compressed = data.to_vec();
-        compressed.truncate(compressed_size.max(data.len() / 3)); // Minimum 33% of original
-        compressed
-    }
-    
-    /// Apply custom underwater-optimized compression
-    fn apply_underwater_compression(&self, data: &[u8]) -> Result<Vec<u8>, TransmissionError> {
-        // Custom compression optimized for underwater beacon messages
-        // Focus on compressing redundant position data and timestamps
-        
-        if data.len() < 10 {
-            return Ok(data.to_vec()); // Too small to compress effectively
-        }
-        
-        let mut compressed = Vec::new();
-        
-        // Add compression header
-        compressed.push(0xAC); // Underwater compression marker
-        
-        // Apply differential encoding for position data
-        // (In real implementation, this would be more sophisticated)
-        let mut prev_byte = 0u8;
-        for &byte in data {
-            let diff = byte.wrapping_sub(prev_byte);
-            compressed.push(diff);
-            prev_byte = byte;
-        }
-        
-        // Ensure we actually achieved compression
-        if compressed.len() >= data.len() {
-            return Ok(data.to_vec()); // No benefit, return original
-        }
-        
-        Ok(compressed)
     }
     
     /// Calculate optimal transmission power using underwater propagation model
@@ -814,8 +710,6 @@ where
     
     /// Execute a single transmission
     fn execute_transmission(&mut self, transmission: &ScheduledTransmission) -> Result<(), TransmissionError> {
-        let _start_time = Instant::now();
-        
         // Check power requirements before transmission
         self.check_power_requirements()?;
         
@@ -823,18 +717,6 @@ where
         if self.config.adaptive_power_enabled {
             self.adapt_transmission_power()?;
         }
-        
-        // Build message based on version
-        let mut message_data = self.build_message(transmission)?;
-        
-        // Apply compression if enabled
-        if self.config.compression_enabled && transmission.underwater_optimized {
-            message_data = self.compress_message_data(&message_data, transmission.compression_type)?;
-        }
-        
-        // Validate message before transmission
-        self.message_builder.validate_message_data(&message_data)
-            .map_err(|e| TransmissionError::MessageBuildFailed(e.to_string()))?;
         
         // Apply underwater propagation model for power optimization
         if transmission.underwater_optimized && self.config.propagation_model_enabled {
@@ -845,7 +727,10 @@ where
             }
         }
         
-        // Execute transmission with timeout
+        // Build the message last, on every attempt: it states its transmission
+        // time, and each millisecond of delay is about 1.5 m of range error.
+        let message_data = self.build_message(transmission)?;
+        
         let transmission_result = self.transceiver.transmit_message_timed(&message_data)
             .map_err(|e| TransmissionError::TransceiverFault(e.to_string()));
         
@@ -897,6 +782,15 @@ where
                     transmission.position,
                     transmission.signal_quality,
                     transmission.sequence_number,
+                )
+            }
+            MessageVersion::V4 => {
+                self.message_builder.build_v4_message(
+                    transmission.beacon_id,
+                    transmission.position,
+                    transmission.signal_quality,
+                    transmission.sequence_number,
+                    crate::message_parser::unix_time_us(),
                 )
             }
         }.map_err(|e| TransmissionError::MessageBuildFailed(e.to_string()))
@@ -1217,12 +1111,10 @@ where
     pub fn get_underwater_statistics(&self) -> UnderwaterOptimizationStats {
         UnderwaterOptimizationStats {
             format_adaptations: self.statistics.format_adaptations,
-            compression_savings_bytes: self.statistics.compression_savings_bytes,
             propagation_adjustments: self.statistics.propagation_adjustments,
             backoff_escalations: self.statistics.backoff_escalations,
             average_signal_quality: self.calculate_average_signal_quality(),
             current_underwater_conditions: self.underwater_conditions.clone(),
-            compression_ratio: self.calculate_compression_ratio(),
         }
     }
     
@@ -1233,16 +1125,6 @@ where
         } else {
             let sum: u32 = self.statistics.signal_quality_history.iter().map(|&x| x as u32).sum();
             Some(sum as f32 / self.statistics.signal_quality_history.len() as f32)
-        }
-    }
-    
-    /// Calculate overall compression ratio
-    fn calculate_compression_ratio(&self) -> Option<f32> {
-        if self.statistics.total_bytes_transmitted == 0 {
-            None
-        } else {
-            let original_bytes = self.statistics.total_bytes_transmitted + self.statistics.compression_savings_bytes;
-            Some(self.statistics.total_bytes_transmitted as f32 / original_bytes as f32)
         }
     }
     
@@ -1260,7 +1142,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MockTransceiver, MockPowerManager};
+    use std::sync::{Arc, Mutex};
+    use crate::{
+        unix_time_us, AnchorMessage, CommError, MessageParser, MockPowerManager, MockTransceiver, PowerMode,
+        RawMessage, TransceiverConfig, TransceiverStatus, TransmissionStatus,
+    };
     
     #[test]
     fn test_transmission_manager_creation() {
@@ -1344,7 +1230,6 @@ mod tests {
         let mut config = TransmissionConfig::default();
         config.underwater_optimization_enabled = true;
         config.adaptive_format_selection = true;
-        config.compression_enabled = true;
         
         let mut transceiver = MockTransceiver::new(1);
         transceiver.configure(crate::TransceiverConfig::default()).unwrap();
@@ -1473,30 +1358,6 @@ mod tests {
     }
     
     #[test]
-    fn test_compression_simulation() {
-        let config = TransmissionConfig::default();
-        let transceiver = MockTransceiver::new(1);
-        let power_manager = MockPowerManager::new();
-        
-        let mut manager = TransmissionManager::new(config, transceiver, power_manager).unwrap();
-        
-        let test_data = vec![0u8; 100]; // 100 bytes of test data
-        
-        // Test LZ4 compression
-        let compressed_lz4 = manager.compress_message_data(&test_data, CompressionType::LZ4).unwrap();
-        assert!(compressed_lz4.len() < test_data.len());
-        
-        // Test deflate compression
-        let compressed_deflate = manager.compress_message_data(&test_data, CompressionType::Deflate).unwrap();
-        assert!(compressed_deflate.len() < test_data.len());
-        assert!(compressed_deflate.len() < compressed_lz4.len()); // Deflate should be better
-        
-        // Test custom compression
-        let compressed_custom = manager.compress_message_data(&test_data, CompressionType::Custom).unwrap();
-        assert!(compressed_custom.len() <= test_data.len());
-    }
-    
-    #[test]
     fn test_propagation_model() {
         let mut config = TransmissionConfig::default();
         config.propagation_model_enabled = true;
@@ -1558,5 +1419,153 @@ mod tests {
         
         // Power should be increased for difficult conditions
         assert!(manager.get_current_power_level() > initial_power);
+    }
+
+    /// Transceiver that records every transmission attempt.
+    struct RecordingTransceiver {
+        inner: MockTransceiver,
+        log: Arc<Mutex<TransmitLog>>,
+    }
+
+    #[derive(Default)]
+    struct TransmitLog {
+        /// Message bytes and the time (Unix microseconds) each attempt ended
+        attempts: Vec<(Vec<u8>, u64)>,
+        failures_left: usize,
+        last_power_change_us: u64,
+    }
+
+    impl TransceiverInterface for RecordingTransceiver {
+        fn transmit_message(&mut self, data: &[u8]) -> Result<(), CommError> {
+            let mut log = self.log.lock().unwrap();
+            let result = if log.failures_left > 0 {
+                log.failures_left -= 1;
+                Err(CommError::Timeout { timeout_ms: 1 })
+            } else {
+                self.inner.transmit_message(data)
+            };
+            log.attempts.push((data.to_vec(), unix_time_us()));
+            result
+        }
+        fn set_transmission_power(&mut self, power_level: u8) -> Result<(), CommError> {
+            self.inner.set_transmission_power(power_level)?;
+            self.log.lock().unwrap().last_power_change_us = unix_time_us();
+            Ok(())
+        }
+        fn read_message(&mut self) -> Result<Option<RawMessage>, CommError> { self.inner.read_message() }
+        fn get_transmission_status(&self) -> TransmissionStatus { self.inner.get_transmission_status() }
+        fn get_status(&self) -> TransceiverStatus { self.inner.get_status() }
+        fn configure(&mut self, config: TransceiverConfig) -> Result<(), CommError> { self.inner.configure(config) }
+        fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>, CommError> { self.inner.send_command(command) }
+        fn is_connected(&self) -> bool { self.inner.is_connected() }
+        fn reset(&mut self) -> Result<(), CommError> { self.inner.reset() }
+        fn get_id(&self) -> u8 { self.inner.get_id() }
+        fn flush_buffers(&mut self) -> Result<(), CommError> { self.inner.flush_buffers() }
+        fn set_power_mode(&mut self, mode: PowerMode) -> Result<(), CommError> { self.inner.set_power_mode(mode) }
+    }
+
+    fn recording_manager(
+        config: TransmissionConfig,
+    ) -> (TransmissionManager<RecordingTransceiver, MockPowerManager>, Arc<Mutex<TransmitLog>>) {
+        let log = Arc::new(Mutex::new(TransmitLog::default()));
+        let mut inner = MockTransceiver::new(1);
+        inner.configure(TransceiverConfig::default()).unwrap();
+        let transceiver = RecordingTransceiver { inner, log: log.clone() };
+        let mut manager = TransmissionManager::new(config, transceiver, MockPowerManager::new()).unwrap();
+        manager.start().unwrap();
+        (manager, log)
+    }
+
+    fn parse(data: &[u8]) -> AnchorMessage {
+        MessageParser::new()
+            .parse_message(&RawMessage {
+                data: data.to_vec(),
+                received_at_us: unix_time_us(),
+                transceiver_id: 1,
+                signal_strength: None,
+            })
+            .unwrap()
+    }
+
+    const POSITION: GeodeticPosition = GeodeticPosition { latitude: 32.123456, longitude: -117.654321, depth: 10.5 };
+
+    #[test]
+    fn every_transmitted_message_parses_back() {
+        let beacon_id = Uuid::new_v4();
+        for adaptive_format_selection in [false, true] {
+            let (mut manager, log) = recording_manager(TransmissionConfig {
+                adaptive_format_selection,
+                ..Default::default()
+            });
+            let versions = [MessageVersion::V1, MessageVersion::V2, MessageVersion::V3, MessageVersion::V4];
+            let priorities = [TransmissionPriority::Normal, TransmissionPriority::Emergency];
+            for priority in priorities {
+                for version in versions {
+                    manager.schedule_transmission(beacon_id, POSITION, 200, version, priority, None).unwrap();
+                }
+            }
+            assert_eq!(manager.process_transmissions(), Ok(8));
+
+            let attempts = std::mem::take(&mut log.lock().unwrap().attempts);
+            let parsed: Vec<_> = attempts.iter().map(|(data, _)| parse(data)).collect();
+            assert_eq!(parsed.len(), 8);
+            for message in &parsed {
+                // V2 stores micro-degrees and millimetres
+                assert!((message.position.latitude - POSITION.latitude).abs() < 1e-6);
+                assert!((message.position.longitude - POSITION.longitude).abs() < 1e-6);
+                assert!((message.position.depth - POSITION.depth).abs() < 1e-3);
+                assert_eq!(message.anchor_id, crate::anchor_id_from_uuid(&beacon_id));
+            }
+            // Emergency messages go first, each group in the order it was scheduled
+            let sent: Vec<_> = parsed.iter().map(|message| message.message_version).collect();
+            if adaptive_format_selection {
+                assert_eq!(sent, [1, 1, 1, 1, 4, 4, 4, 4]);
+            } else {
+                assert_eq!(sent, [1, 2, 3, 4, 1, 2, 3, 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn retried_message_states_the_time_of_the_retry() {
+        let (mut manager, log) = recording_manager(TransmissionConfig { retry_backoff_ms: 1, ..Default::default() });
+        log.lock().unwrap().failures_left = 2;
+        manager
+            .schedule_transmission(Uuid::new_v4(), POSITION, 200, MessageVersion::V4, TransmissionPriority::Normal, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.get_statistics().successful_transmissions == 0 {
+            assert!(Instant::now() < deadline, "message was not retried");
+            manager.process_transmissions().unwrap();
+            std::thread::yield_now();
+        }
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.attempts.len(), 3);
+        for pair in log.attempts.windows(2) {
+            let (_, previous_attempt_us) = &pair[0];
+            let retry = parse(&pair[1].0);
+            assert!(retry.timestamp_us >= *previous_attempt_us, "retry carries the time of an earlier attempt");
+        }
+    }
+
+    #[test]
+    fn transmission_time_is_taken_after_the_power_level_is_set() {
+        let (mut manager, log) = recording_manager(TransmissionConfig::default());
+        manager
+            .schedule_transmission(Uuid::new_v4(), POSITION, 200, MessageVersion::V4, TransmissionPriority::Normal, None)
+            .unwrap();
+        assert_eq!(manager.process_transmissions(), Ok(1));
+        let log = log.lock().unwrap();
+        assert!(log.last_power_change_us > 0);
+        assert!(parse(&log.attempts[0].0).timestamp_us >= log.last_power_change_us);
+    }
+
+    #[test]
+    fn poor_signal_does_not_select_the_format_with_whole_second_timestamps() {
+        let (mut manager, _) = recording_manager(TransmissionConfig::default());
+        let mut select = |quality| manager.select_optimal_message_format(quality, TransmissionPriority::Normal);
+        assert_eq!(select(10), Ok(MessageVersion::V1));
+        assert_eq!(select(200), Ok(MessageVersion::V4));
     }
 }

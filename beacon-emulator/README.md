@@ -10,8 +10,9 @@ The beacon emulator creates and manages virtual beacons that transmit positionin
 
 - **Virtual Beacon Management**: Create, configure, and manage multiple virtual beacons with full lifecycle control
 - **Movement Patterns**: Support for stationary, linear, circular, and random movement patterns with real-time position updates
-- **Protocol Compatibility**: Uses the same message formats (V1, V2, V3) as real beacons with identical timing characteristics
+- **Protocol Compatibility**: Uses the same message formats (V1, V2, V3, V4) as real beacons with identical timing characteristics. V4 is the default; select another with `create --version`
 - **Virtual Communication Space**: Shared communication medium enabling virtual receivers to connect and receive beacon signals
+- **Signal Travel Time**: Receivers that give their position get each message when the signal would reach them, see [Travel time](#travel-time)
 - **Test Scenarios**: Predefined beacon arrangements (triangle, square, line, grid) for systematic testing
 - **Real-time Monitoring**: Live status monitoring with transmission statistics and position tracking
 - **Comprehensive Logging**: Activity logging with export capabilities in JSON and CSV formats
@@ -37,8 +38,8 @@ cargo run -p beacon-emulator -- [COMMAND] [OPTIONS]
 ## Quick Start
 
 ```bash
-# 1. Create a virtual beacon
-beacon-emulator create --lat 32.123 --lon 45.476 --depth 10.0
+# 1. Create virtual beacons
+beacon-emulator scenario square --spacing 150 --center 32.0,45.0,10.0 --interval 1000 --start-all
 
 # 2. Start daemon mode for transmission
 beacon-emulator daemon --auto-start &
@@ -46,8 +47,8 @@ beacon-emulator daemon --auto-start &
 # 3. Monitor beacon activity
 beacon-emulator monitor
 
-# 4. Connect virtual receiver (in another terminal)
-cd receiver && cargo run -- virtual --channel default
+# 4. Connect a virtual receiver at 30 m depth with a pressure sensor (in another terminal)
+cargo run -p receiver -- virtual --sim-position 32.0002,45.0002,30 --depth 30
 
 # 5. Export test data
 beacon-emulator export --output test_results.json --duration 300
@@ -102,7 +103,7 @@ beacon-emulator update <beacon-id> --position 32.456,45.789,15.0
 
 ```bash
 # Create triangular test arrangement
-beacon-emulator scenario triangle --spacing 100 --start-all
+beacon-emulator scenario triangle --count 3 --spacing 100 --start-all
 
 # Create grid for stress testing
 beacon-emulator scenario grid --count 25 --spacing 50
@@ -124,6 +125,20 @@ beacon-emulator performance --detailed
 beacon-emulator export --output results.json --include-messages --duration 1800
 ```
 
+### Travel time
+
+```bash
+# Fresh water at 4 degrees Celsius instead of the default 1500 m/s (1400 to 1600 accepted)
+beacon-emulator --ipc-port 8765 daemon --sound-speed 1421
+```
+
+A receiver that subscribes with its position gets `PropagatedMessage`: the message is
+delivered at `arrival_time_us`, which is the time of transmission plus the straight-line
+distance divided by the sound speed. Messages of near beacons overtake those of far ones.
+A receiver that subscribes without a position gets `VirtualMessage` at once. An impossible
+position is answered with an `Error`. With `--ipc-port 0` the system picks a free port,
+which the daemon prints.
+
 ### Automation
 
 ```bash
@@ -132,7 +147,7 @@ beacon-emulator batch --file test_scenario.json
 
 # CI/CD integration
 beacon-emulator --automation-mode reset --force
-beacon-emulator --automation-mode scenario triangle --start-all
+beacon-emulator --automation-mode scenario triangle --count 3 --start-all
 beacon-emulator --automation-mode daemon --background &
 ```
 
@@ -164,6 +179,7 @@ beacon-emulator/
 │   ├── unit_tests.rs              # Unit tests
 │   ├── performance_tests.rs       # Performance benchmarks
 │   ├── cli_workflow_tests.rs      # CLI workflow tests
+│   ├── binary_tests.rs            # System tests of the real binary
 │   └── mock_framework.rs          # Testing utilities
 ├── data/
 │   └── emulator_state.json        # Persistent state file

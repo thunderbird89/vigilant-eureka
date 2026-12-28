@@ -489,17 +489,14 @@ impl BaseTransceiver {
     
     /// Create raw message from validated data
     pub fn create_raw_message(&mut self, data: Vec<u8>, signal_strength: Option<u8>) -> RawMessage {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let timestamp = crate::message_parser::unix_time_us();
             
         self.stats.record_message_received(data.len());
         self.status.last_message_time = Some(Instant::now());
         
         RawMessage {
             data,
-            timestamp_received: timestamp,
+            received_at_us: timestamp,
             transceiver_id: self.id,
             signal_strength,
         }

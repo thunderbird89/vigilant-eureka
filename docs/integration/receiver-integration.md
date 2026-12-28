@@ -19,6 +19,12 @@ This guide provides comprehensive information for integrating the underwater pos
 
 The beacon system is designed to be fully compatible with existing receiver systems while providing enhanced capabilities through new message formats and features. The integration maintains backward compatibility while enabling advanced positioning features.
 
+> **Status**: The message formats below are implemented and exact. The interfaces, configuration files
+> and `beacon` subcommands in the sections after [Communication Protocols](#communication-protocols)
+> are integration sketches, not existing code. For the receiver in this repository see
+> [Receiver Configuration](../configuration/receiver-configuration.md) and
+> [Virtual Receiver Integration](../virtual-receiver-integration.md).
+
 ### Integration Goals
 
 - **Backward Compatibility**: Existing receivers continue to work without modification
@@ -45,140 +51,97 @@ The beacon system is designed to be fully compatible with existing receiver syst
 
 ### Supported Message Versions
 
-The beacon system supports multiple message format versions for compatibility:
+All formats are little-endian, have a fixed length, start with the version byte and end in a CRC-16
+(polynomial 0xA001, initial value 0xFFFF) over all bytes before it. Existing layouts never change; a
+change gets a new version. Depth is in metres, positive **down**.
 
-#### Version 1 (V1) - Legacy Format
+| Version | Length | Beacon ID | Transmission time | Worth in range | Depth limit | Use |
+|---|---|---|---|---|---|---|
+| **V4** | 50 bytes | UUID | Unix **microseconds** | 1.5 mm | 11 000 m | **Default. Use it for positioning** |
+| V3 | 50 bytes | UUID | Unix milliseconds | 1.5 m | 11 000 m | Existing receivers |
+| V1 | 36 bytes | 16 bit | Unix milliseconds | 1.5 m | 11 000 m | Existing receivers, weak signals |
+| V2 | 23 bytes | 16 bit | Whole seconds | **1500 m** | 65.535 m | **Unusable for ranging** |
 
-```rust
-// V1 Message Structure (16 bytes)
-pub struct V1Message {
-    pub header: u8,           // 0xAA
-    pub anchor_id: u16,       // Beacon identifier (legacy 16-bit)
-    pub latitude: i32,        // Latitude * 10^7 (degrees)
-    pub longitude: i32,       // Longitude * 10^7 (degrees)
-    pub depth: u16,           // Depth in centimeters
-    pub signal_quality: u8,   // Signal quality (0-100)
-    pub sequence: u8,         // Sequence number
-    pub checksum: u16,        // CRC16 checksum
-}
-```
+The receiver refuses V2 messages. V1, V2 and V3 timestamps are truncated, which the receiver takes
+into account.
 
-**Usage:**
-```rust
-use shared_positioning::{MessageBuilder, GeodeticPosition};
+#### Version 1 (V1)
 
-let builder = MessageBuilder::new();
-let position = GeodeticPosition {
-    latitude: 40.7128,
-    longitude: -74.0060,
-    altitude: 0.0,
-};
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | Version, 1 |
+| 1 | 2 | Anchor ID, `u16`, not 0 |
+| 3 | 8 | Transmission time, `u64`, Unix milliseconds |
+| 11 | 8 | Latitude in degrees, `f64` |
+| 19 | 8 | Longitude in degrees, `f64` |
+| 27 | 4 | Depth in metres, `f32` |
+| 31 | 1 | Signal quality, 0-255 |
+| 32 | 2 | Sequence number, `u16` |
+| 34 | 2 | CRC-16 |
 
-// Build V1 message for legacy receivers
-let v1_message = builder.build_v1_message(
-    beacon_id_as_u16, // Convert UUID to u16 for legacy compatibility
-    position,
-    95, // signal quality
-    1   // sequence number
-)?;
-```
+#### Version 2 (V2)
 
-#### Version 2 (V2) - Enhanced Format
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | Version, 2 |
+| 1 | 2 | Anchor ID, `u16`, not 0 |
+| 3 | 4 | Transmission time, `u32`, seconds since 2024-01-01 00:00 UTC |
+| 7 | 4 | Latitude in degrees * 10^6, `i32` |
+| 11 | 4 | Longitude in degrees * 10^6, `i32` |
+| 15 | 2 | Depth in millimetres, `u16` |
+| 17 | 1 | Signal quality, 0-255 |
+| 18 | 2 | Sequence number, `u16` |
+| 20 | 1 | Flags, reserved |
+| 21 | 2 | CRC-16 |
 
-```rust
-// V2 Message Structure (24 bytes)
-pub struct V2Message {
-    pub header: u8,           // 0xAB
-    pub anchor_id: u16,       // Beacon identifier
-    pub latitude: i32,        // Latitude * 10^7 (degrees)
-    pub longitude: i32,       // Longitude * 10^7 (degrees)
-    pub altitude: i32,        // Altitude in millimeters
-    pub timestamp: u32,       // Unix timestamp
-    pub signal_quality: u8,   // Signal quality (0-100)
-    pub satellite_count: u8,  // GPS satellite count
-    pub hdop: u16,           // Horizontal dilution of precision * 100
-    pub sequence: u16,        // Extended sequence number
-    pub checksum: u16,        // CRC16 checksum
-}
-```
+#### Version 3 (V3) and Version 4 (V4)
 
-**Usage:**
-```rust
-// Build V2 message with enhanced information
-let v2_message = builder.build_v2_message(
-    beacon_id_as_u16,
-    position,
-    95, // signal quality
-    1   // sequence number
-)?;
-```
+The layouts are the same. Only the unit of the time differs.
 
-#### Version 3 (V3) - UUID Format
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | Version, 3 or 4 |
+| 1 | 16 | Beacon UUID, not nil |
+| 17 | 8 | Transmission time, `u64`, Unix milliseconds (V3) or microseconds (V4) |
+| 25 | 8 | Latitude in degrees, `f64` |
+| 33 | 8 | Longitude in degrees, `f64` |
+| 41 | 4 | Depth in metres, `f32` |
+| 45 | 1 | Signal quality, 0-255 |
+| 46 | 2 | Sequence number, `u16` |
+| 48 | 2 | CRC-16 |
+
+### Building and Parsing
 
 ```rust
-// V3 Message Structure (40 bytes)
-pub struct V3Message {
-    pub header: u8,           // 0xAC
-    pub beacon_id: [u8; 16],  // UUID beacon identifier
-    pub latitude: i32,        // Latitude * 10^7 (degrees)
-    pub longitude: i32,       // Longitude * 10^7 (degrees)
-    pub altitude: i32,        // Altitude in millimeters
-    pub timestamp: u64,       // Unix timestamp (microseconds)
-    pub signal_quality: u8,   // Signal quality (0-100)
-    pub satellite_count: u8,  // GPS satellite count
-    pub hdop: u16,           // Horizontal dilution of precision * 100
-    pub vdop: u16,           // Vertical dilution of precision * 100
-    pub sequence: u32,        // Extended sequence number
-    pub flags: u8,           // Status flags
-    pub checksum: u16,        // CRC16 checksum
-}
+use shared_positioning::{unix_time_us, GeodeticPosition, MessageBuilder, MessageParser, RawMessage};
+
+let position = GeodeticPosition { latitude: 40.7128, longitude: -74.0060, depth: 1.5 };
+let transmit_time_us = unix_time_us(); // when the signal leaves the transducer
+let data = MessageBuilder::new().build_v4_message(beacon_uuid, position, 255, sequence, transmit_time_us)?;
+
+let message = MessageParser::new().parse_message(&RawMessage {
+    data,
+    received_at_us, // when the signal arrived, not when it was read or processed
+    transceiver_id: 1,
+    signal_strength: None,
+})?;
+let travel_time_us = received_at_us as i64 - message.timestamp_us as i64;
 ```
 
-**Usage:**
-```rust
-use uuid::Uuid;
-
-// Build V3 message with full UUID support
-let v3_message = builder.build_v3_message(
-    Uuid::new_v4(),
-    position,
-    95, // signal quality
-    1   // sequence number
-)?;
-```
+- Take the transmission time as late as possible. Queueing or retrying a finished message makes the
+  ranges longer.
+- Builders refuse a position the format cannot carry (negative depth, V2 deeper than 65.535 m, NaN)
+  and a nil UUID, instead of transmitting something else.
+- Tell beacons apart by `AnchorMessage::source_id()`. `anchor_id` is derived from the UUID for V3 and
+  V4, and two beacons can share it.
+- The receiver clock must be synchronised with the beacons, see
+  [what the accuracy depends on](../configuration/receiver-configuration.md#what-the-accuracy-depends-on).
 
 ### Message Format Selection
 
-```rust
-// Configure message format based on receiver capabilities
-pub fn configure_message_format(receiver_version: ReceiverVersion) -> MessageVersion {
-    match receiver_version {
-        ReceiverVersion::Legacy => MessageVersion::V1,
-        ReceiverVersion::Enhanced => MessageVersion::V2,
-        ReceiverVersion::Modern => MessageVersion::V3,
-        ReceiverVersion::Auto => {
-            // Auto-detect based on receiver response
-            detect_receiver_capabilities()
-        }
-    }
-}
-```
-
-### Backward Compatibility
-
-```rust
-// Beacon configuration for mixed receiver environments
-[transmission]
-# Support multiple message versions simultaneously
-message_versions = ["V1", "V2", "V3"]
-version_selection_mode = "auto"  # or "broadcast_all"
-legacy_compatibility_enabled = true
-
-# Transmission scheduling for multiple versions
-v1_interval_ms = 5000
-v2_interval_ms = 10000
-v3_interval_ms = 15000
-```
+A beacon transmits one format, set by `transmission.message_version` in its
+[configuration](../configuration/beacon-configuration.md). A receiver can handle a mix of beacons with
+different formats.
 
 ## Communication Protocols
 
@@ -361,8 +324,8 @@ impl IntegratedReceiver {
         let position = Position {
             x: message.position.longitude,
             y: message.position.latitude,
-            z: message.position.altitude,
-            timestamp: message.timestamp,
+            z: message.position.depth, // positive down
+            timestamp: message.timestamp_us,
             accuracy: self.calculate_accuracy(&message),
         };
         
@@ -490,7 +453,7 @@ impl IntegratedSystem {
 # Receiver configuration for beacon integration
 [beacon_integration]
 enabled = true
-message_versions = ["V1", "V2", "V3"]
+message_versions = ["V1", "V3", "V4"]  # V2 is unusable for ranging
 auto_detect_version = true
 fallback_to_legacy = true
 
@@ -684,14 +647,14 @@ fn test_multi_version_compatibility() {
     
     // Create beacons with different message versions
     let v1_beacon = create_beacon_with_version(MessageVersion::V1);
-    let v2_beacon = create_beacon_with_version(MessageVersion::V2);
     let v3_beacon = create_beacon_with_version(MessageVersion::V3);
+    let v4_beacon = create_beacon_with_version(MessageVersion::V4);
     
     // Process mixed message stream
     let mixed_messages = interleave_messages(vec![
         v1_beacon.generate_test_messages(50),
-        v2_beacon.generate_test_messages(50),
         v3_beacon.generate_test_messages(50),
+        v4_beacon.generate_test_messages(50),
     ]);
     
     for message in mixed_messages {
@@ -856,7 +819,7 @@ impl MemoryOptimizedReceiver {
 **Problem**: Receiver cannot parse beacon messages
 ```
 Error: Unknown message format
-Raw data: [0xAC, 0x12, 0x34, ...]
+Raw data: [0x03, 0x12, 0x34, ...]
 ```
 
 **Diagnosis:**
@@ -865,7 +828,7 @@ Raw data: [0xAC, 0x12, 0x34, ...]
 beacon test-message-format --receiver-type legacy --message-version V3
 
 # Analyze raw message data
-beacon analyze-message --data "AC123456..." --format hex
+beacon analyze-message --data "03123456..." --format hex
 ```
 
 **Solution:**
@@ -876,13 +839,13 @@ beacon.configure_message_version(MessageVersion::V1); // Use V1 for legacy recei
 // Or enable multi-version support
 beacon.enable_multi_version_transmission(vec![
     MessageVersion::V1,
-    MessageVersion::V2,
+    MessageVersion::V4,
 ]);
 ```
 
 #### Timing Synchronization Issues
 
-**Problem**: Position calculations inconsistent due to timing
+**Problem**: Position calculations inconsistent due to timing. A clock that is 15 s off, as below, makes ranging impossible.
 ```
 Warning: Timestamp mismatch detected
 Beacon time: 2024-01-15T10:30:00Z
@@ -893,7 +856,7 @@ Receiver time: 2024-01-15T10:29:45Z
 ```toml
 [beacon_integration.timing]
 timestamp_synchronization = true
-max_time_difference_s = 30
+max_time_difference_ms = 1  # 1 ms is 1.5 m of range
 ntp_synchronization = true
 ```
 
@@ -927,7 +890,7 @@ beacon integration-status --receiver-config receiver.toml
 
 # Output:
 # Integration Status: Active
-# Supported Versions: V1, V2, V3
+# Supported Versions: V1, V2, V3, V4
 # Active Beacons: 3
 # Positioning Quality: 95.2%
 # Last Position: 2024-01-15T10:30:00Z
@@ -1069,7 +1032,7 @@ beacon validate-config --config enhanced-config.toml --strict
 # Recommended integration configuration
 [beacon_integration]
 # Enable all supported versions for maximum compatibility
-message_versions = ["V1", "V2", "V3"]
+message_versions = ["V1", "V3", "V4"]  # V2 is unusable for ranging
 auto_detect_version = true
 fallback_to_legacy = true
 

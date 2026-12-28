@@ -27,7 +27,7 @@ fn main() {
     // Parse it back
     let raw_v1 = RawMessage {
         data: v1_message,
-        timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+        received_at_us: shared_positioning::message_parser::unix_time_us(),
         transceiver_id: 1,
         signal_strength: Some(200),
     };
@@ -44,7 +44,7 @@ fn main() {
     // Parse it back
     let raw_v2 = RawMessage {
         data: v2_message,
-        timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+        received_at_us: shared_positioning::message_parser::unix_time_us(),
         transceiver_id: 1,
         signal_strength: Some(200),
     };
@@ -61,7 +61,7 @@ fn main() {
     // Parse it back
     let raw_v3 = RawMessage {
         data: v3_message,
-        timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+        received_at_us: shared_positioning::message_parser::unix_time_us(),
         transceiver_id: 1,
         signal_strength: Some(200),
     };

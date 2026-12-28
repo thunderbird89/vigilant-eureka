@@ -106,10 +106,14 @@ pub trait TransceiverInterface {
 ```rust
 pub struct AnchorMessage {
     pub anchor_id: u16,
+    pub beacon_uuid: Option<Uuid>,  // V3 and V4 only
     pub timestamp_ms: u64,
+    pub timestamp_us: u64,          // Transmission time, exact to 1 us in V4
     pub position: GeodeticPosition,
     pub signal_quality: u8,
     pub message_sequence: u16,
+    pub message_version: u8,
+    pub checksum: u16,
 }
 
 pub struct GeodeticPosition {
@@ -127,11 +131,17 @@ pub struct GeodeticPosition {
 - Geometric quality assessment
 - Error propagation and uncertainty estimation
 
-**Algorithm Selection:**
-- **3+ Anchors:** Linearized least-squares trilateration
-- **Poor Geometry:** Regularized least-squares (Tikhonov regularization)
-- **Coplanar Anchors:** 2D trilateration with depth estimation
-- **3 Anchors Only:** 2D solution with weighted depth averaging
+**Algorithm:** `receiver/src/solver.rs` fits the position to the measured ranges by generalised least
+squares, with the pressure sensor as an additional measurement if there is one.
+- **Fewer than 3 anchors, or anchors so close to a line that the two sides cannot be told apart:** error
+- **Contradictory ranges:** a single faulty anchor is excluded if it can be identified without doubt and at least five others remain, otherwise error
+- **Undetected fault:** the position is computed again without each anchor in turn. The result states how far off it can be if any one anchor is faulty, with a warning if that exceeds the accuracy limit
+- **Suspect measurement:** if the rest fits clearly better without one anchor or without the pressure sensor, the stated accuracy is widened to hold without it, with a warning. The depth is withheld, or the position refused, if that exceeds the limit
+- **Two simultaneous faults:** not covered; they can give a wrong position without a warning
+- **Pressure sensor:** the reading is current, the signals may be older. The vertical motion possible in between is added to its uncertainty
+- **Motion:** the highest receiver speed times the age of the oldest signal is added to the stated accuracy
+- **Undetermined depth (e.g. surface buoys only):** horizontal position without a depth. Its stated accuracy covers all depths that fit, so it is refused more often than with a pressure sensor
+- **3 Anchors Only:** position without cross-check, with a warning, also if there is a pressure sensor
 
 #### 4. Coordinate System Manager
 **Purpose:** Handles coordinate transformations and reference frame management
@@ -224,10 +234,10 @@ pub struct AnchorConfig {
 #[repr(C, packed)]
 pub struct CompactAnchorMessage {
     pub anchor_id: u16,
-    pub timestamp_ms: u32,      // Relative timestamp
+    pub timestamp_ms: u64,      // Unix milliseconds
     pub lat_micro_deg: i32,     // Latitude * 1e6
     pub lon_micro_deg: i32,     // Longitude * 1e6
-    pub depth_mm: u16,          // Depth in millimeters
+    pub depth_mm: i32,          // Depth in millimeters
     pub quality: u8,
 }
 ```
@@ -247,14 +257,14 @@ pub enum PositioningError {
 
 ### Error Recovery Strategies
 1. **Insufficient Anchors:** Wait for additional signals, use last known position
-2. **Poor Geometry:** Apply regularization, increase uncertainty estimates
-3. **Stale Data:** Extrapolate position, reduce confidence
-4. **Computation Errors:** Fallback to simpler algorithms, report degraded accuracy
+2. **Poor Geometry:** Report an error instead of an unreliable position
+3. **Stale Data:** Ignore it; report the last position with its age and growing uncertainty
+4. **Computation Errors:** Report the error
 
 ### Graceful Degradation
-- **4 → 3 Anchors:** Switch to 2D positioning with depth estimation
-- **3 → 2 Anchors:** Provide bearing/range to nearest anchor
-- **Poor Signal Quality:** Increase uncertainty bounds, apply filtering
+- **Depth not determined:** Horizontal position only
+- **Fewer than 3 Anchors, or contradictory ranges:** Last known position for up to 30 s, marked as not measured
+- **After that:** Error
 
 ## Testing Strategy
 

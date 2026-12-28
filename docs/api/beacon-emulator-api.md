@@ -186,6 +186,34 @@ impl VirtualChannel {
 }
 ```
 
+### IpcServer
+
+Serves receivers over TCP on 127.0.0.1. The protocol is described in
+[Virtual Receiver Integration](../virtual-receiver-integration.md#ipc-protocol).
+
+```rust
+impl IpcServer {
+    /// Port 0 lets the system pick a free one
+    pub fn new(port: Option<u16>) -> Self;
+    /// Sound speed used to model travel time, 1400 to 1600 m/s. Call it before start
+    pub fn with_sound_speed(self, speed_m_per_s: f64) -> Result<Self, EmulatorError>;
+    pub async fn start(&mut self) -> Result<(), EmulatorError>;
+    /// The bound port, once started
+    pub fn port(&self) -> u16;
+    pub fn get_communication_space(&self) -> Arc<RwLock<VirtualCommunicationSpace>>;
+    pub async fn shutdown(&self) -> Result<(), EmulatorError>;
+}
+```
+
+`EmulatorManager` starts one with `start_ipc_server(port)`; set the sound speed before with
+`set_sound_speed(speed)`. A `VirtualBeacon` stops when it is dropped, so keep it for as long as it has to
+transmit. `receiver/tests/emulator_end_to_end.rs` is a complete example.
+
+### Configuration templates
+
+`generate_config_template` and `generate_emulator_config_template` return the path of the file they wrote,
+whose extension follows the format and can differ from the one requested.
+
 ## Public API
 
 ### Data Types
@@ -251,16 +279,16 @@ pub struct VirtualBeaconStats {
     pub position_updates: u64,
 }
 
-/// Virtual message structure
+/// Virtual message structure, defined in shared_positioning
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualMessage {
     pub beacon_id: Uuid,
+    /// Transmission time, serialised as Unix microseconds
     pub timestamp: SystemTime,
     pub position: GeodeticPosition,
+    /// The bytes a real beacon would transmit, V4 by default
     pub message_data: Vec<u8>,
     pub signal_quality: u8,
-    pub sequence_number: u16,
-    pub message_version: MessageVersion,
 }
 
 /// Performance metrics
@@ -384,7 +412,7 @@ impl CustomMovementPattern for SpiralMovementPattern {
         GeodeticPosition {
             latitude: initial_position.latitude + lat_offset,
             longitude: initial_position.longitude + lon_offset,
-            altitude: initial_position.altitude,
+            depth: initial_position.depth,
         }
     }
     
@@ -467,7 +495,7 @@ impl CustomMessageBuilder for EnvironmentalMessageBuilder {
         message.extend_from_slice(&beacon_id.as_bytes());
         message.extend_from_slice(&position.latitude.to_le_bytes());
         message.extend_from_slice(&position.longitude.to_le_bytes());
-        message.extend_from_slice(&position.altitude.to_le_bytes());
+        message.extend_from_slice(&position.depth.to_le_bytes());
         message.extend_from_slice(&sequence_number.to_le_bytes());
         
         // Environmental data extension
@@ -570,7 +598,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create beacon configuration
     let beacon_config = BeaconConfig {
         transmission_interval_ms: 5000,
-        message_version: MessageVersion::V3,
+        message_version: MessageVersion::V4,
         ..Default::default()
     };
     
@@ -588,7 +616,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let position = GeodeticPosition {
         latitude: 32.123,
         longitude: 45.476,
-        altitude: -10.0,
+        depth: 10.0,
     };
     
     let beacon_id = emulator.create_beacon(None, position, Some(virtual_config)).await?;
@@ -642,7 +670,7 @@ impl BeaconTestFramework {
             center: GeodeticPosition {
                 latitude: 32.0,
                 longitude: 45.0,
-                altitude: -10.0,
+                depth: 10.0,
             },
             beacon_config: Default::default(),
             start_immediately: true,
@@ -696,7 +724,7 @@ impl BeaconTestFramework {
             center: GeodeticPosition {
                 latitude: 32.0,
                 longitude: 45.0,
-                altitude: -10.0,
+                depth: 10.0,
             },
             beacon_config: BeaconConfig {
                 transmission_interval_ms: 1000, // Fast transmission
@@ -889,7 +917,7 @@ pub mod test_utils {
         VirtualBeaconConfig {
             beacon_config: BeaconConfig {
                 transmission_interval_ms: 1000,
-                message_version: MessageVersion::V3,
+                message_version: MessageVersion::V4,
                 ..Default::default()
             },
             movement_pattern: MovementPattern::Stationary,
@@ -903,7 +931,7 @@ pub mod test_utils {
         GeodeticPosition {
             latitude: lat,
             longitude: lon,
-            altitude: -depth,
+            depth,
         }
     }
     

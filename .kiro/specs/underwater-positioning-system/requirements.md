@@ -17,8 +17,9 @@ The current prototype validates the theoretical feasibility through trilateratio
 1. WHEN the system receives acoustic signals from at least 3 anchor nodes THEN the system SHALL calculate and return a 2D position with estimated depth
 2. WHEN the system receives acoustic signals from 4 anchor nodes THEN the system SHALL calculate and return a precise 3D position including depth
 3. WHEN anchor nodes are positioned in a non-degenerate geometric configuration THEN the system SHALL achieve positioning accuracy within 1-2 meters
-4. WHEN anchor nodes are in a nearly collinear or coplanar configuration THEN the system SHALL still provide a position estimate with reduced accuracy (5-10 meters) and issue appropriate warnings
+4. WHEN anchor nodes are so nearly collinear that the positions on both sides of the line fit the ranges and lie further apart than the accuracy limit allows THEN the system SHALL refuse to give a position and report an error that states the reason
 5. WHEN the calculated position has low confidence due to poor geometry THEN the system SHALL report the estimated accuracy and condition number to the user
+6. WHEN anchor nodes are in a coplanar but not nearly collinear configuration THEN the system SHALL still provide a position estimate with reduced accuracy (5-10 meters) and issue appropriate warnings
 
 ### Requirement 2: JANUS Transceiver Interface
 
@@ -28,7 +29,7 @@ The current prototype validates the theoretical feasibility through trilateratio
 
 1. WHEN interfacing with JANUS transceivers THEN the system SHALL communicate via standard interfaces (UART, I2C, SPI)
 2. WHEN receiving data from transceivers THEN the system SHALL parse structured messages containing anchor ID, timestamp, and position data
-3. WHEN processing anchor messages THEN the system SHALL handle timing data with millisecond precision as provided by the transceiver
+3. WHEN processing anchor messages THEN the system SHALL handle timing data with microsecond precision (message format V4), or with the precision the format provides
 4. WHEN multiple transceivers are connected THEN the system SHALL manage concurrent data streams from different anchor sources
 5. WHEN transceiver communication fails THEN the system SHALL detect and report communication errors with specific transceiver identification
 

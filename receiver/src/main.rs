@@ -1,29 +1,28 @@
-use nalgebra::{Matrix3, Vector3};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use nalgebra::Vector3;
 use serde::Deserialize;
-use std::f64::consts::PI;
-use clap::{Parser, Subcommand};
+use shared_positioning::{GeodeticPosition, PositioningError};
 
-// Import shared components from shared-positioning library
-use shared_positioning::{
-    MessageParser, TransceiverInterface, CoordinateSystemManager, 
-    PositioningError, ErrorRecoveryManager, SystemConfig
-};
-
-use virtual_transceiver::{VirtualTransceiver, VirtualTransceiverFactory};
+use solver::{DepthReading, Observation, PositionFix, SolverConfig};
+use sound_speed::Water;
 
 pub mod accuracy_validation;
 pub mod performance_monitor;
 pub mod optimization_cache;
 pub mod message_parser_demo;
 pub mod transceiver_demo;
-pub mod advanced_positioning;
 pub mod graceful_degradation;
 pub mod coordinate_system_demo;
 pub mod virtual_transceiver;
 pub mod virtual_receiver_demo;
 pub mod ipc_client;
-
-const SPEED_OF_SOUND_WATER: f64 = 1500.0; // m/s
+pub mod live;
+pub mod solver;
+pub mod sound_speed;
+pub mod tracking;
 
 // Fixed-point arithmetic support for microcontrollers without FPU
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,46 +32,45 @@ pub struct FixedPoint32 {
 }
 
 impl FixedPoint32 {
-    pub fn new(value: f64, scale: u8) -> Self {
-        let multiplier = 1i32 << scale;
-        Self {
-            value: (value * multiplier as f64) as i32,
-            scale,
+    /// `None` if the value does not fit into 32 bits with `scale` fractional bits.
+    pub fn new(value: f64, scale: u8) -> Option<Self> {
+        if scale > 30 {
+            return None;
         }
+        Some(Self { value: to_i32((value * (1i32 << scale) as f64).trunc())?, scale })
     }
     
     pub fn to_f64(self) -> f64 {
-        let divisor = 1i32 << self.scale;
-        self.value as f64 / divisor as f64
+        self.value as f64 / (1i32 << self.scale) as f64
     }
     
-    pub fn add(self, other: Self) -> Self {
-        assert_eq!(self.scale, other.scale);
-        Self {
-            value: self.value + other.value,
-            scale: self.scale,
-        }
+    /// The operations return `None` on overflow and for operands of different scale.
+    pub fn add(self, other: Self) -> Option<Self> {
+        self.combine(other, i32::checked_add)
     }
     
-    pub fn sub(self, other: Self) -> Self {
-        assert_eq!(self.scale, other.scale);
-        Self {
-            value: self.value - other.value,
-            scale: self.scale,
-        }
+    pub fn sub(self, other: Self) -> Option<Self> {
+        self.combine(other, i32::checked_sub)
     }
     
-    pub fn mul(self, other: Self) -> Self {
-        assert_eq!(self.scale, other.scale);
-        let result = (self.value as i64 * other.value as i64) >> self.scale;
-        Self {
-            value: result as i32,
-            scale: self.scale,
+    pub fn mul(self, other: Self) -> Option<Self> {
+        self.combine(other, |a, b| i32::try_from((a as i64 * b as i64) >> self.scale).ok())
+    }
+    
+    fn combine(self, other: Self, operation: impl Fn(i32, i32) -> Option<i32>) -> Option<Self> {
+        if self.scale != other.scale {
+            return None;
         }
+        Some(Self { value: operation(self.value, other.value)?, scale: self.scale })
     }
 }
 
-// Memory-optimized position representation for embedded systems
+/// Convert to integer, or `None` if the value is out of range or not a number.
+fn to_i32(value: f64) -> Option<i32> {
+    (value >= i32::MIN as f64 && value <= i32::MAX as f64).then_some(value as i32)
+}
+
+// Memory-optimized position representation using fixed-point arithmetic
 #[derive(Debug, Clone, Copy)]
 pub struct LocalPosition {
     pub east_mm: i32,   // millimeters east
@@ -81,12 +79,13 @@ pub struct LocalPosition {
 }
 
 impl LocalPosition {
-    pub fn new(east_m: f64, north_m: f64, down_m: f64) -> Self {
-        Self {
-            east_mm: (east_m * 1000.0) as i32,
-            north_mm: (north_m * 1000.0) as i32,
-            down_mm: (down_m * 1000.0) as i32,
-        }
+    /// `None` beyond 2147 km, which does not fit into 32 bits.
+    pub fn new(east_m: f64, north_m: f64, down_m: f64) -> Option<Self> {
+        Some(Self {
+            east_mm: to_i32((east_m * 1000.0).round())?,
+            north_mm: to_i32((north_m * 1000.0).round())?,
+            down_mm: to_i32((down_m * 1000.0).round())?,
+        })
     }
     
     pub fn to_meters(&self) -> (f64, f64, f64) {
@@ -108,39 +107,27 @@ impl LocalPosition {
 #[derive(Debug, Clone, Copy)]
 pub struct CompactAnchorMessage {
     pub anchor_id: u16,
-    pub timestamp_ms: u32,      // Relative timestamp (saves 4 bytes vs u64)
+    pub timestamp_ms: u64,
     pub lat_micro_deg: i32,     // Latitude * 1e6 (saves 4 bytes vs f64)
     pub lon_micro_deg: i32,     // Longitude * 1e6 (saves 4 bytes vs f64)
-    pub depth_mm: u16,          // Depth in millimeters (saves 6 bytes vs f64)
+    pub depth_mm: i32,          // Depth in millimeters (saves 4 bytes vs f64)
     pub quality: u8,            // Signal quality indicator
 }
 
-// Global base timestamp for relative timestamp calculations
-static mut BASE_TIMESTAMP_MS: u64 = 0;
-
 impl CompactAnchorMessage {
-    pub fn set_base_timestamp(base_ms: u64) {
-        unsafe {
-            BASE_TIMESTAMP_MS = base_ms;
-        }
-    }
-    
-    pub fn new(anchor_id: u16, timestamp_ms: u64, lat: f64, lon: f64, depth: f64, quality: u8) -> Self {
-        let relative_timestamp = unsafe {
-            if BASE_TIMESTAMP_MS == 0 {
-                BASE_TIMESTAMP_MS = timestamp_ms;
-            }
-            (timestamp_ms.saturating_sub(BASE_TIMESTAMP_MS)) as u32
+    /// `None` if the position is not on Earth or too deep for any ocean.
+    pub fn new(anchor_id: u16, timestamp_ms: u64, lat: f64, lon: f64, depth: f64, quality: u8) -> Option<Self> {
+        let scaled = |value: f64, min: f64, max: f64, scale: f64| {
+            (value >= min && value <= max).then_some((value * scale).round() as i32)
         };
-        
-        Self {
+        Some(Self {
             anchor_id,
-            timestamp_ms: relative_timestamp,
-            lat_micro_deg: (lat * 1_000_000.0) as i32,
-            lon_micro_deg: (lon * 1_000_000.0) as i32,
-            depth_mm: (depth * 1000.0) as u16,
+            timestamp_ms,
+            lat_micro_deg: scaled(lat, -90.0, 90.0, 1e6)?,
+            lon_micro_deg: scaled(lon, -180.0, 180.0, 1e6)?,
+            depth_mm: scaled(depth, 0.0, 11_000.0, 1e3)?,
             quality,
-        }
+        })
     }
     
     pub fn get_position(&self) -> Position {
@@ -152,9 +139,7 @@ impl CompactAnchorMessage {
     }
     
     pub fn get_timestamp(&self) -> u64 {
-        unsafe {
-            BASE_TIMESTAMP_MS + self.timestamp_ms as u64
-        }
+        self.timestamp_ms
     }
 }
 
@@ -231,13 +216,18 @@ pub struct EmbeddedAnchorConfig {
 }
 
 impl EmbeddedAnchorConfig {
-    pub fn new(id: u16, lat: f64, lon: f64, depth: f64, max_range_m: f32) -> Self {
-        Self {
-            id,
-            position: CompactAnchorMessage::new(id, 0, lat, lon, depth, 255),
-            max_range_mm: (max_range_m * 1000.0) as u32,
-            enabled: true,
+    /// `None` if the position is invalid or the range does not fit into 32 bits.
+    pub fn new(id: u16, lat: f64, lon: f64, depth: f64, max_range_m: f32) -> Option<Self> {
+        let max_range_mm = max_range_m as f64 * 1000.0;
+        if !(max_range_mm >= 0.0 && max_range_mm <= u32::MAX as f64) {
+            return None;
         }
+        Some(Self {
+            id,
+            position: CompactAnchorMessage::new(id, 0, lat, lon, depth, 255)?,
+            max_range_mm: max_range_mm as u32,
+            enabled: true,
+        })
     }
     
     pub fn get_max_range_m(&self) -> f32 {
@@ -286,383 +276,95 @@ struct AnchorsJson {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Anchor {
-    id: String,
-    timestamp: u64, // milliseconds
-    position: Position,
+    pub id: String,
+    pub timestamp: u64, // milliseconds
+    pub position: Position,
 }
 
 #[derive(Debug, Deserialize, Clone, Default, PartialEq)]
 pub struct Position {
-    lat: f64,  // degrees
+    pub lat: f64,  // degrees
     #[serde(rename = "long")]
-    lon: f64,  // degrees
-    depth: f64, // meters (positive down)
+    pub lon: f64,  // degrees
+    pub depth: f64, // meters (positive down)
 }
 
-fn deg_to_rad(deg: f64) -> f64 {
-    deg * PI / 180.0
+/// Observations from anchors that state their transmission time in milliseconds,
+/// all heard at `receiver_time_ms`.
+pub fn observe(anchors: &[Anchor], receiver_time_ms: u64) -> Vec<Observation> {
+    anchors
+        .iter()
+        .map(|anchor| Observation {
+            id: anchor.id.clone(),
+            position: GeodeticPosition {
+                latitude: anchor.position.lat,
+                longitude: anchor.position.lon,
+                depth: anchor.position.depth,
+            },
+            travel_time_s: (receiver_time_ms as i128 - anchor.timestamp as i128) as f64 / 1000.0,
+            // Both times are rounded to 1 ms: sqrt(2 / 12) ms
+            timing_sigma_s: 0.00041,
+            age_s: 0.0,
+        })
+        .collect()
 }
 
-/// Convert geographic coordinate to local tangent plane (END - East, North, Down) in metres relative to reference.
-/// Returns (x_east, y_north, z_down) where z_down is positive downward.
-fn geodetic_to_local(pos: &Position, reference: &Position) -> Vector3<f64> {
-    // Approx meters per degree at reference latitude (valid for very small areas)
-    let lat0_rad = deg_to_rad(reference.lat);
-    let meters_per_deg_lat = 111_132.0; // roughly constant
-    let meters_per_deg_lon = 111_320.0 * lat0_rad.cos();
+/// Sample data for the demos, heard at `SAMPLE_TIME_MS` at `SAMPLE_POSITION`.
+const SAMPLE_JSON: &str = include_str!("../anchors.json");
+const SAMPLE_TIME_MS: u64 = 1723111199990;
+const SAMPLE_POSITION: GeodeticPosition = GeodeticPosition { latitude: 32.124, longitude: 45.478, depth: 60.0 };
 
-    let dlat = pos.lat - reference.lat;
-    let dlon = pos.lon - reference.lon;
-
-    let north = dlat * meters_per_deg_lat;
-    let east = dlon * meters_per_deg_lon;
-    let down = pos.depth;
-
-    Vector3::new(east, north, down)
+fn sample_anchors() -> Result<Vec<Anchor>, serde_json::Error> {
+    Ok(serde_json::from_str::<AnchorsJson>(SAMPLE_JSON)?.anchors)
 }
 
-/// Convert local tangent plane (END) coordinates back to geodetic position.
-fn local_to_geodetic(local_pos: &Vector3<f64>, reference: &Position) -> Position {
-    let lat0_rad = deg_to_rad(reference.lat);
-    let meters_per_deg_lat = 111_132.0;
-    let meters_per_deg_lon = 111_320.0 * lat0_rad.cos();
-
-    let east = local_pos.x;
-    let north = local_pos.y;
-    let down = local_pos.z;
-
-    let lat_est = reference.lat + north / meters_per_deg_lat;
-    let lon_est = reference.lon + east / meters_per_deg_lon;
-    let depth_est = down;
-
-    Position {
-        lat: lat_est,
-        lon: lon_est,
-        depth: depth_est,
-    }
-}
-
-/// Performance-monitored trilateration with timing and memory tracking
-pub fn trilaterate_with_monitoring(
-    anchors: &[Anchor],
-    receiver_time_ms: u64,
-    monitor: Option<&mut performance_monitor::PerformanceMonitor>,
-) -> Result<(Position, Vector3<f64>), String> {
-    use performance_monitor::{PerformanceMetrics, MemoryTracker, TimingProfiler};
-    use std::time::Instant;
-
-    let start_time = Instant::now();
-    let mut memory_tracker = MemoryTracker::new();
-    let mut profiler = TimingProfiler::new();
-    
-    profiler.start();
-    
-    // Track memory usage for input data
-    let input_memory = std::mem::size_of_val(anchors) + std::mem::size_of::<u64>();
-    memory_tracker.track_allocation("input_data", input_memory);
-    
-    let result = trilaterate_internal(anchors, receiver_time_ms, &mut profiler, &mut memory_tracker);
-    
-    let total_time = start_time.elapsed();
-    profiler.checkpoint("total_computation");
-    
-    // Record performance metrics
-    if let Some(monitor) = monitor {
-        let metrics = PerformanceMetrics {
-            computation_time_ms: total_time.as_secs_f64() * 1000.0,
-            memory_usage_bytes: memory_tracker.get_peak_usage(),
-            operation_count: 1,
-            timestamp: start_time,
-        };
-        monitor.record_metrics(metrics);
-    }
-    
-    result
-}
-
-/// Original trilateration function for backward compatibility
-pub fn trilaterate(
-    anchors: &[Anchor],
-    receiver_time_ms: u64,
-) -> Result<(Position, Vector3<f64>), String> {
-    trilaterate_with_monitoring(anchors, receiver_time_ms, None)
-}
-
-/// Internal trilateration implementation with detailed profiling
-fn trilaterate_internal(
-    anchors: &[Anchor],
-    receiver_time_ms: u64,
-    profiler: &mut performance_monitor::TimingProfiler,
-    memory_tracker: &mut performance_monitor::MemoryTracker,
-) -> Result<(Position, Vector3<f64>), String> {
-    profiler.checkpoint("validation_start");
-    
-    if anchors.len() < 3 || anchors.len() > 4 {
-        return Err("Between 3 and 4 anchors required".to_string());
-    }
-
-    // Track memory for intermediate calculations
-    let positions_memory = std::mem::size_of::<Vector3<f64>>() * anchors.len();
-    let distances_memory = std::mem::size_of::<f64>() * anchors.len();
-    memory_tracker.track_allocation("positions_vec", positions_memory);
-    memory_tracker.track_allocation("distances_vec", distances_memory);
-
-    // Reference position (first anchor) for local tangent plane
-    let reference_pos = &anchors[0].position;
-    profiler.checkpoint("coordinate_conversion_start");
-
-    // Convert anchor positions to local coordinates and compute distances
-    let mut positions: Vec<Vector3<f64>> = Vec::new();
-    let mut distances: Vec<f64> = Vec::new();
-
-    for anchor in anchors {
-        let local = geodetic_to_local(&anchor.position, reference_pos);
-        positions.push(local);
-
-        let dt_ms = receiver_time_ms as i64 - anchor.timestamp as i64;
-        if dt_ms < 0 {
-            return Err(format!(
-                "Receiver time earlier than anchor time for anchor {}",
-                anchor.id
-            ));
-        }
-        let dt_sec = dt_ms as f64 / 1000.0;
-        distances.push(SPEED_OF_SOUND_WATER * dt_sec);
-    }
-
-    profiler.checkpoint("coordinate_conversion_complete");
-
-    // Handle 3-anchor case: 2D solution only
-    if anchors.len() == 3 {
-        profiler.checkpoint("3_anchor_processing_start");
-        eprintln!(
-            "WARNING: Only 3 anchors available. Providing 2D position without depth information. \
-            Depth will be estimated as average anchor depth."
-        );
-        
-        let p1 = positions[0];
-        let d1_sq = distances[0] * distances[0];
-        
-        // Use 2x2 system for x,y coordinates only
-        let mut a_data_2d = [[0.0; 2]; 2];
-        let mut b_data = [0.0; 2];
-        
-        for i in 1..3 {
-            let pi = positions[i];
-            let di_sq = distances[i] * distances[i];
-            let row = i - 1;
-            a_data_2d[row][0] = 2.0 * (pi.x - p1.x);
-            a_data_2d[row][1] = 2.0 * (pi.y - p1.y);
-
-            // For 3 anchors, we assume the receiver is at approximately the same depth as anchors
-            // This simplifies the equation by removing the z component
-            b_data[row] = d1_sq - di_sq
-                + pi.x.powi(2) - p1.x.powi(2)
-                + pi.y.powi(2) - p1.y.powi(2)
-                + pi.z.powi(2) - p1.z.powi(2);
-        }
-        
-        let a_mat = nalgebra::Matrix2::from_rows(&[
-            nalgebra::RowVector2::new(a_data_2d[0][0], a_data_2d[0][1]),
-            nalgebra::RowVector2::new(a_data_2d[1][0], a_data_2d[1][1]),
-        ]);
-        let b_vec = nalgebra::Vector2::new(b_data[0], b_data[1]);
-        
-        // Check if anchors are collinear in 2D
-        let det = a_mat.determinant();
-        if det.abs() < 1e-10 {
-            return Err("Anchors are collinear - cannot determine position".to_string());
-        }
-        
-        // Solve for x,y coordinates
-        let xy_solution = a_mat.try_inverse()
-            .ok_or("Cannot solve: anchors are nearly collinear")?
-            * b_vec;
-        
-        // Estimate depth as weighted average of anchor depths based on distances
-        let total_weight: f64 = distances.iter().map(|d| 1.0 / (d + 1.0)).sum();
-        let estimated_depth: f64 = positions.iter()
-            .zip(distances.iter())
-            .map(|(p, d)| p.z * (1.0 / (d + 1.0)) / total_weight)
-            .sum();
-        
-        let position_local = Vector3::new(xy_solution.x, xy_solution.y, estimated_depth);
-        let geodetic_pos = local_to_geodetic(&position_local, reference_pos);
-        
-        return Ok((geodetic_pos, position_local));
-    }
-
-    // For 4 anchors, continue with existing logic...
-
-    // Check for geometric quality - detect nearly collinear anchors
-    // For life-supporting systems, we need good geometry
-    let p1 = positions[0];
-    let p2 = positions[1];
-    let p3 = positions[2];
-    let p4 = positions[3];
-    
-    // Compute the volume of the tetrahedron formed by the 4 anchors
-    // If this volume is too small, the anchors are nearly coplanar or collinear
-    let v1 = p2 - p1;
-    let v2 = p3 - p1;
-    let v3 = p4 - p1;
-    let volume = (v1.cross(&v2)).dot(&v3).abs() / 6.0;
-    
-    // Compute the maximum distance between anchors for scale
-    let mut max_dist: f64 = 0.0;
-    for i in 0..4 {
-        for j in i+1..4 {
-            let dist = (positions[i] - positions[j]).norm();
-            max_dist = max_dist.max(dist);
-        }
-    }
-    
-    // The volume should be significant relative to the scale
-    // For a regular tetrahedron with edge length L, volume = L³/(6√2) ≈ 0.118 L³
-    // For coplanar anchors, volume will be 0, but we can still do 2D trilateration
-    // We'll check for truly degenerate cases (collinear or nearly collinear)
-    let min_volume = 0.0001 * max_dist.powi(3);  // Much smaller threshold
-    
-    // Also check if anchors are coplanar (all at same depth)
-    let depths: Vec<f64> = positions.iter().map(|p| p.z).collect();
-    let all_same_depth = depths.iter().all(|&d| (d - depths[0]).abs() < 1e-6);
-    
-    // For non-coplanar anchors, check 3D volume
-    if !all_same_depth && volume < min_volume {
-        eprintln!(
-            "WARNING: Anchor geometry is nearly degenerate (collinear or coplanar). \
-            Volume = {:.6} m³, recommended = {:.6} m³. \
-            Position accuracy may be reduced to 5-10 meters.",
-            volume, min_volume
-        );
-    }
-    
-    // For coplanar anchors, check 2D configuration
-    if all_same_depth {
-        // Check if anchors form a good 2D configuration
-        // Compute area of triangles formed by first 3 anchors
-        let area_123 = ((p2.x - p1.x) * (p3.y - p1.y) - (p3.x - p1.x) * (p2.y - p1.y)).abs() / 2.0;
-        let area_124 = ((p2.x - p1.x) * (p4.y - p1.y) - (p4.x - p1.x) * (p2.y - p1.y)).abs() / 2.0;
-        let area_134 = ((p3.x - p1.x) * (p4.y - p1.y) - (p4.x - p1.x) * (p3.y - p1.y)).abs() / 2.0;
-        let area_234 = ((p3.x - p2.x) * (p4.y - p2.y) - (p4.x - p2.x) * (p3.y - p2.y)).abs() / 2.0;
-        
-        let min_area = area_123.min(area_124).min(area_134).min(area_234);
-        let min_required_area = 0.01 * max_dist.powi(2);  // 1% of max_dist squared
-        
-        if min_area < min_required_area {
-            eprintln!(
-                "WARNING: Anchor geometry is nearly collinear in 2D. \
-                Minimum triangle area = {:.3} m², recommended = {:.3} m². \
-                Position accuracy may be reduced to 5-10 meters.",
-                min_area, min_required_area
-            );
-        }
-    }
-
-    // Trilateration using linearized form
-    let d1_sq = distances[0] * distances[0];
-
-    // For coplanar anchors at same depth, we need to handle this specially
-    if all_same_depth {
-        // Use only x,y components for 2D trilateration
-        let mut a_data_2d = [[0.0; 2]; 3];
-        let mut b_data = [0.0; 3];
-        
-        for i in 1..4 {
-            let pi = positions[i];
-            let di_sq = distances[i] * distances[i];
-            let row = i - 1;
-            a_data_2d[row][0] = 2.0 * (pi.x - p1.x);
-            a_data_2d[row][1] = 2.0 * (pi.y - p1.y);
-
-            b_data[row] = d1_sq - di_sq
-                + pi.x.powi(2) - p1.x.powi(2)
-                + pi.y.powi(2) - p1.y.powi(2);
-        }
-        
-        // Create overdetermined 3x2 matrix for least squares
-        let a_mat = nalgebra::Matrix3x2::from_rows(&[
-            nalgebra::RowVector2::new(a_data_2d[0][0], a_data_2d[0][1]),
-            nalgebra::RowVector2::new(a_data_2d[1][0], a_data_2d[1][1]),
-            nalgebra::RowVector2::new(a_data_2d[2][0], a_data_2d[2][1]),
-        ]);
-        let b_vec = Vector3::new(b_data[0], b_data[1], b_data[2]);
-        
-        // Solve using least squares
-        let svd = a_mat.svd(true, true);
-        let xy_solution = svd.solve(&b_vec, 1.0e-9).map_err(|e| e.to_string())?;
-        
-        // Construct full 3D position with the common depth
-        let position_local = Vector3::new(xy_solution.x, xy_solution.y, depths[0]);
-        
-        // Convert back to lat/lon/depth for reporting
-        let geodetic_pos = local_to_geodetic(&position_local, reference_pos);
-        
-        return Ok((geodetic_pos, position_local));
-    }
-
-    // For non-coplanar anchors, use full 3D trilateration
-    let mut a_data = [[0.0; 3]; 3];
-    let mut b_data = [0.0; 3];
-    for i in 1..4 {
-        let pi = positions[i];
-        let di_sq = distances[i] * distances[i];
-        let row = i - 1;
-        a_data[row][0] = 2.0 * (pi.x - p1.x);
-        a_data[row][1] = 2.0 * (pi.y - p1.y);
-        a_data[row][2] = 2.0 * (pi.z - p1.z);
-
-        b_data[row] = d1_sq - di_sq
-            + pi.x.powi(2) - p1.x.powi(2)
-            + pi.y.powi(2) - p1.y.powi(2)
-            + pi.z.powi(2) - p1.z.powi(2);
-    }
-
-    let a_mat = Matrix3::from_rows(&[
-        nalgebra::RowVector3::new(a_data[0][0], a_data[0][1], a_data[0][2]),
-        nalgebra::RowVector3::new(a_data[1][0], a_data[1][1], a_data[1][2]),
-        nalgebra::RowVector3::new(a_data[2][0], a_data[2][1], a_data[2][2]),
-    ]);
-    let b_vec = Vector3::new(b_data[0], b_data[1], b_data[2]);
-
-    // Check condition number of the matrix
-    let svd = a_mat.svd(true, true);
-    let singular_values = svd.singular_values;
-    let condition_number = if singular_values[2].abs() > 1e-10 {
-        singular_values[0] / singular_values[2]
+/// How far off the horizontal position can be if any one of the anchors is faulty.
+fn describe_single_fault(fix: &PositionFix) -> String {
+    if fix.single_fault_horizontal_m.is_finite() {
+        format!("{:.1} m", fix.single_fault_horizontal_m)
     } else {
-        f64::INFINITY
-    };
-    
-    let position_local = if condition_number > 1000.0 {
-        eprintln!(
-            "WARNING: Anchor configuration is ill-conditioned (condition number = {:.1}). \
-            Position accuracy may be reduced to 5-10 meters.",
-            condition_number
-        );
-        
-        // Use regularized least squares (Tikhonov regularization)
-        // Add small values to diagonal to stabilize the solution
-        let lambda = 1e-6 * singular_values[0]; // Regularization parameter
-        let mut a_regularized = a_mat;
-        for i in 0..3 {
-            a_regularized[(i, i)] += lambda;
-        }
-        
-        let svd_reg = a_regularized.svd(true, true);
-        svd_reg.solve(&b_vec, 1.0e-9).map_err(|e| e.to_string())?
-    } else {
-        svd.solve(&b_vec, 1.0e-9).map_err(|e| e.to_string())?
-    };
+        "cannot be determined".to_string()
+    }
+}
 
-    // Convert back to lat/lon/depth for reporting
-    let geodetic_pos = local_to_geodetic(&position_local, reference_pos);
+/// Everything there is to know about a fix, one item per line.
+pub fn describe_fix(fix: &PositionFix) -> String {
+    let depth = fix.depth_m.map_or("not determined".to_string(), |depth| format!("{depth:.2} m"));
+    let residuals: Vec<String> =
+        fix.residuals_m.iter().map(|(id, residual)| format!("{id} {residual:+.2} m")).collect();
+    let mut lines = vec![
+        format!("Position: lat={:.7}, lon={:.7}", fix.latitude, fix.longitude),
+        format!("Depth: {depth}"),
+        format!("Local position: {:.2} m east, {:.2} m north of the first anchor", fix.east_m, fix.north_m),
+        format!(
+            "Accuracy (95 %): horizontal {:.2} m, vertical {:.2} m",
+            fix.horizontal_accuracy_m, fix.vertical_accuracy_m
+        ),
+        format!("Horizontal accuracy if one anchor is faulty: {}", describe_single_fault(fix)),
+        format!(
+            "Geometry: condition number {:.1}, HDOP {:.2}, VDOP {:.2}, redundancy {}",
+            fix.condition_number, fix.hdop, fix.vdop, fix.redundancy
+        ),
+        format!("Residuals: {}", residuals.join(", ")),
+    ];
+    if !fix.excluded_anchors.is_empty() {
+        lines.push(format!("Excluded anchors: {}", fix.excluded_anchors.join(", ")));
+    }
+    lines.extend(fix.warnings.iter().map(|warning| format!("Warning: {warning}")));
+    lines.join("\n")
+}
 
-    Ok((geodetic_pos, position_local))
+/// Compute a position from a JSON file and describe it.
+fn position_from_json(path: &str, receiver_time_ms: u64, options: &SolverOptions) -> Result<String, Error> {
+    let json = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let data: AnchorsJson = serde_json::from_str(&json).map_err(|e| format!("cannot parse {path}: {e}"))?;
+    let config = options.config()?;
+    let fix = solver::solve(&observe(&data.anchors, receiver_time_ms), options.depth(), &config)?;
+    Ok(options.describe_sound_speed(&config).unwrap_or_default() + &describe_fix(&fix))
 }
 
 // Demonstration function showing embedded-optimized data structures usage
-pub fn embedded_positioning_demo() {
+pub fn embedded_positioning_demo() -> Result<(), Error> {
     println!("=== Embedded Positioning System Demo ===");
     
     // Initialize system configuration
@@ -670,67 +372,40 @@ pub fn embedded_positioning_demo() {
     println!("System config: sound speed = {:.1} m/s, max anchor age = {}ms", 
              config.get_sound_speed_m_per_s(), config.max_anchor_age_ms);
     
-    // Create anchor buffer with fixed size (no heap allocation)
+    // Store the messages in compact form in a buffer of fixed size (no heap allocation)
     let mut anchor_buffer: AnchorBuffer<8> = AnchorBuffer::new();
-    
-    // Set up base timestamp for compact messages
-    let base_time = 1723111199000u64;
-    CompactAnchorMessage::set_base_timestamp(base_time);
-    
-    // Create compact anchor messages (much smaller memory footprint)
-    let anchors = [
-        CompactAnchorMessage::new(1, base_time + 986, 32.12345, 45.47675, 0.0, 255),
-        CompactAnchorMessage::new(2, base_time + 988, 32.12365, 45.47695, 0.0, 254),
-        CompactAnchorMessage::new(3, base_time + 988, 32.12365, 45.47655, 0.0, 253),
-        CompactAnchorMessage::new(4, base_time + 986, 32.12385, 45.47675, 0.0, 252),
-    ];
-    
-    // Add to buffer
-    for anchor in anchors.iter() {
-        anchor_buffer.push(*anchor);
+    for (i, anchor) in sample_anchors()?.iter().enumerate() {
+        let Position { lat, lon, depth } = anchor.position;
+        let message = CompactAnchorMessage::new(i as u16 + 1, anchor.timestamp, lat, lon, depth, 255)
+            .ok_or_else(|| format!("anchor {} has no valid position", anchor.id))?;
+        anchor_buffer.push(message);
     }
-    
     println!("Added {} anchor messages to buffer", anchor_buffer.len());
     
-    // Get recent messages (within 5 seconds)
-    let current_time = base_time + 1000;
-    let recent_messages = anchor_buffer.get_recent_messages(5000, current_time);
-    
-    let mut valid_anchors = Vec::new();
-    for msg_opt in recent_messages.iter() {
-        if let Some(msg) = msg_opt {
-            // Copy values to avoid unaligned access to packed struct
-            let anchor_id = msg.anchor_id;
-            // Convert compact message back to legacy format for trilateration
-            let anchor = Anchor {
-                id: anchor_id.to_string(),
-                timestamp: msg.get_timestamp(),
-                position: msg.get_position(),
-            };
-            valid_anchors.push(anchor);
-        }
-    }
-    
+    let valid_anchors: Vec<Anchor> = anchor_buffer
+        .get_recent_messages(config.max_anchor_age_ms, SAMPLE_TIME_MS)
+        .iter()
+        .flatten()
+        .map(|message| {
+            // Copy the value to avoid unaligned access to the packed struct
+            let anchor_id = message.anchor_id;
+            Anchor { id: anchor_id.to_string(), timestamp: message.get_timestamp(), position: message.get_position() }
+        })
+        .collect();
     println!("Found {} recent anchor messages", valid_anchors.len());
     
-    // Perform trilateration
-    if let Ok((geodetic_pos, local_pos)) = trilaterate(&valid_anchors, current_time) {
-        // Convert to memory-optimized local position
-        let embedded_pos = LocalPosition::new(local_pos.x, local_pos.y, local_pos.z);
-        let (east, north, down) = embedded_pos.to_meters();
-        
-        println!("Position calculated successfully:");
-        println!("  Embedded local position: east={:.2}m, north={:.2}m, down={:.2}m", east, north, down);
-        println!("  Geodetic: lat={:.6}, lon={:.6}, depth={:.2}m", 
-                 geodetic_pos.lat, geodetic_pos.lon, geodetic_pos.depth);
-        
-        // Demonstrate fixed-point arithmetic for microcontrollers without FPU
-        let fixed_east = FixedPoint32::new(east, 16);
-        let fixed_north = FixedPoint32::new(north, 16);
-        println!("  Fixed-point (16-bit fractional): east={:.3}, north={:.3}", 
-                 fixed_east.to_f64(), fixed_north.to_f64());
-    } else {
-        println!("Trilateration failed");
+    let solver_config =
+        SolverConfig { sound_speed_mps: config.get_sound_speed_m_per_s(), ..SolverConfig::default() };
+    let fix = solver::solve(&observe(&valid_anchors, SAMPLE_TIME_MS), None, &solver_config)?;
+    println!("{}", describe_fix(&fix));
+    println!("True position: {SAMPLE_POSITION:?}");
+    
+    if let Some(position) = fix.depth_m.and_then(|depth| LocalPosition::new(fix.east_m, fix.north_m, depth)) {
+        println!("Embedded local position: {position:?}");
+    }
+    // Fixed-point arithmetic for microcontrollers without FPU
+    if let (Some(east), Some(north)) = (FixedPoint32::new(fix.east_m, 16), FixedPoint32::new(fix.north_m, 16)) {
+        println!("Fixed-point (16-bit fractional): east={:.3}, north={:.3}", east.to_f64(), north.to_f64());
     }
     
     // Show memory usage
@@ -742,6 +417,7 @@ pub fn embedded_positioning_demo() {
     println!("FixedPoint32: {} bytes", mem::size_of::<FixedPoint32>());
     println!("AnchorBuffer<8>: {} bytes", mem::size_of::<AnchorBuffer<8>>());
     println!("EmbeddedSystemConfig: {} bytes", mem::size_of::<EmbeddedSystemConfig>());
+    Ok(())
 }
 
 /// Demonstration of message parsing and validation system
@@ -761,6 +437,17 @@ pub fn coordinate_system_management_demo() {
     coordinate_system_demo::coordinate_system_demo();
 }
 
+/// Default of `--max-age` in seconds. It must exceed the interval at which the
+/// beacons transmit, 5 s by default in the emulator, or beacons drop out between
+/// two transmissions. The 2 s on top cover travel time and delays. More would do
+/// harm: the motion since the oldest signal is added to the accuracy, so at 1 m/s a
+/// signal older than 6 to 8 s takes the whole fix beyond the limit of 10 m. A
+/// beacon that fell silent must be dropped before that, for the others to be used.
+const DEFAULT_MAX_AGE_S: u64 = 7;
+
+/// Errors shown to the user; `main` prints the message
+type Error = Box<dyn std::error::Error>;
+
 /// CLI structure for receiver program
 #[derive(Parser)]
 #[command(name = "receiver")]
@@ -768,6 +455,112 @@ pub fn coordinate_system_management_demo() {
 pub struct Cli {
     #[command(subcommand)]
     command: Option<ReceiverCommand>,
+}
+
+/// Measurements and error estimates for the solver
+#[derive(Args)]
+pub struct SolverOptions {
+    /// Depth from the pressure sensor of the receiver in metres
+    #[arg(long, allow_negative_numbers = true)]
+    depth: Option<f64>,
+    
+    /// Standard deviation of --depth in metres
+    #[arg(long, default_value_t = 0.5, requires = "depth")]
+    depth_sigma: f64,
+    
+    /// Water temperature in degrees Celsius, averaged between the beacons and the
+    /// receiver. Gives the sound speed, together with --salinity
+    #[arg(long, requires = "salinity", conflicts_with = "sound_speed", allow_negative_numbers = true)]
+    water_temp: Option<f64>,
+    
+    /// Standard deviation of --water-temp in degrees. The default allows for layered
+    /// water, where the surface or the receiver can be far from the mean
+    #[arg(long, default_value_t = 5.0, requires = "water_temp", conflicts_with = "sound_speed_sigma")]
+    water_temp_sigma: f64,
+    
+    /// Salinity in g/kg: 0 in fresh water, about 35 in the ocean
+    #[arg(long, requires = "water_temp")]
+    salinity: Option<f64>,
+    
+    /// Sound speed in m/s, if known from a probe [default: 1500 with a large uncertainty]
+    #[arg(long)]
+    sound_speed: Option<f64>,
+    
+    /// Standard deviation of the sound speed in m/s [default: 2 with --sound-speed,
+    /// calculated with --water-temp, else 20]
+    #[arg(long)]
+    sound_speed_sigma: Option<f64>,
+    
+    /// Standard deviation of the anchor positions in metres [default: 1]
+    #[arg(long)]
+    anchor_sigma: Option<f64>,
+    
+    /// Standard deviation of the offset between receiver and beacon clocks in ms [default: 1]
+    #[arg(long)]
+    clock_sigma_ms: Option<f64>,
+    
+    /// Highest speed of the receiver in m/s. The distance it may have moved since the
+    /// oldest signal arrived is added to the stated accuracy
+    #[arg(long, default_value_t = SolverConfig::default().max_receiver_speed_mps)]
+    max_speed: f64,
+}
+
+impl SolverOptions {
+    fn depth(&self) -> Option<DepthReading> {
+        self.depth.map(|depth_m| DepthReading { depth_m, sigma_m: self.depth_sigma })
+    }
+    
+    fn config(&self) -> Result<SolverConfig, PositioningError> {
+        let mut config = self.sound_speed.map_or_else(SolverConfig::default, SolverConfig::with_measured_sound_speed);
+        if let (Some(temperature_c), Some(salinity_g_per_kg)) = (self.water_temp, self.salinity) {
+            let water = Water {
+                temperature_c,
+                temperature_sigma_c: self.water_temp_sigma,
+                salinity_g_per_kg,
+                receiver_depth_m: self.depth,
+            };
+            (config.sound_speed_mps, config.sound_speed_sigma_mps) = water.sound_speed()?;
+        }
+        if let Some(sigma) = self.sound_speed_sigma {
+            config.sound_speed_sigma_mps = sigma;
+        }
+        if let Some(sigma) = self.anchor_sigma {
+            config.anchor_sigma_m = sigma;
+        }
+        if let Some(sigma) = self.clock_sigma_ms {
+            config.clock_sigma_s = sigma / 1000.0;
+        }
+        config.max_receiver_speed_mps = self.max_speed;
+        Ok(config)
+    }
+    
+    /// The sound speed that `config` contains, if it was calculated.
+    fn describe_sound_speed(&self, config: &SolverConfig) -> Option<String> {
+        self.water_temp?;
+        Some(format!(
+            "Sound speed from temperature and salinity: {:.1} m/s, standard deviation {:.1} m/s\n",
+            config.sound_speed_mps, config.sound_speed_sigma_mps
+        ))
+    }
+}
+
+/// Parse LAT,LON,DEPTH in degrees and metres.
+fn parse_position(text: &str) -> Result<GeodeticPosition, String> {
+    let values: Vec<f64> = text
+        .split(',')
+        .map(|value| value.trim().parse().map_err(|e| format!("'{value}': {e}")))
+        .collect::<Result<_, _>>()?;
+    match values[..] {
+        [latitude, longitude, depth]
+            if (-90.0..=90.0).contains(&latitude)
+                && (-180.0..=180.0).contains(&longitude)
+                && (0.0..=11_000.0).contains(&depth) =>
+        {
+            Ok(GeodeticPosition { latitude, longitude, depth })
+        }
+        [_, _, _] => Err("position is out of range".to_string()),
+        _ => Err("expected LAT,LON,DEPTH".to_string()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -783,21 +576,45 @@ pub enum ReceiverCommand {
         id: u8,
         
         /// Update interval in seconds
-        #[arg(short, long, default_value = "1")]
+        #[arg(short, long, default_value = "1", value_parser = clap::value_parser!(u64).range(1..=3600))]
         update_interval: u64,
         
-        /// Maximum number of positioning attempts
-        #[arg(short, long, default_value = "100")]
-        max_attempts: usize,
+        /// Number of positioning attempts, successful or not, one per update interval
+        #[arg(short, long, default_value = "100", value_parser = clap::value_parser!(u32).range(1..))]
+        max_attempts: u32,
+        
+        /// Ignore beacons last heard longer ago than this, in seconds. Must exceed the
+        /// transmission interval of the beacons
+        #[arg(long, default_value_t = DEFAULT_MAX_AGE_S, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        max_age: u64,
+        
+        /// Host of the beacon emulator
+        #[arg(long, default_value = ipc_client::DEFAULT_IPC_HOST)]
+        host: String,
+        
+        /// Port of the beacon emulator
+        #[arg(long, default_value_t = ipc_client::DEFAULT_IPC_PORT)]
+        port: u16,
+        
+        /// True position of the simulated receiver, from which the emulator derives the travel
+        /// times. Without it there is no position
+        #[arg(long, value_name = "LAT,LON,DEPTH", value_parser = parse_position, allow_hyphen_values = true)]
+        sim_position: Option<GeodeticPosition>,
+        
+        #[command(flatten)]
+        solver: SolverOptions,
     },
     
-    /// Run receiver with JSON anchor data (legacy mode)
+    /// Compute one position from a JSON file with anchor data
     Json {
         /// JSON file path
         json_file: String,
         
         /// Receiver timestamp in milliseconds
         receiver_timestamp: u64,
+        
+        #[command(flatten)]
+        solver: SolverOptions,
     },
     
     /// Run embedded positioning demo
@@ -815,9 +632,6 @@ pub enum ReceiverCommand {
     /// Run transceiver demo
     TransceiverDemo,
     
-    /// Run advanced positioning demo
-    AdvancedPositioningDemo,
-    
     /// Run error handling demo
     ErrorHandlingDemo,
     
@@ -825,189 +639,9 @@ pub enum ReceiverCommand {
     VirtualReceiverDemo,
 }
 
-/// Virtual receiver implementation that connects to beacon emulator
-pub async fn run_virtual_receiver(
-    channel: String,
-    id: u8,
-    update_interval: u64,
-    max_attempts: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Starting virtual receiver {} on channel '{}'", id, channel);
-    
-    // Create and connect virtual transceiver
-    let mut transceiver = VirtualTransceiverFactory::create_and_connect(id, channel.clone()).await?;
-    
-    println!("Connected to virtual channel '{}', waiting for beacon messages...", channel);
-    
-    let mut message_parser = MessageParser::new();
-    let mut anchor_messages: Vec<Anchor> = Vec::new();
-    let mut positioning_attempts = 0;
-    
-    let update_duration = std::time::Duration::from_secs(update_interval);
-    let mut last_update = std::time::Instant::now();
-    let mut last_status_log = std::time::Instant::now();
-    
-    loop {
-        // Check for new messages
-        match transceiver.read_message() {
-            Ok(Some(raw_message)) => {
-                println!("\n🎯 MESSAGE PROCESSING:");
-                println!("   Signal Strength: {}/255", raw_message.signal_strength.unwrap_or(0));
-                println!("   Message Length: {} bytes", raw_message.data.len());
-                println!("   Transceiver ID: {}", raw_message.transceiver_id);
-                
-                // Parse the message
-                match message_parser.parse_message(&raw_message) {
-                    Ok(parsed_message) => {
-                        println!("✅ MESSAGE PARSED SUCCESSFULLY:");
-                        println!("   Anchor ID: {}", parsed_message.anchor_id);
-                        println!("   Sequence: {}", parsed_message.message_sequence);
-                        println!("   Message Version: {:?}", parsed_message.message_version);
-                        println!("   Parsed Position: lat={:.6}°, lon={:.6}°, depth={:.2}m", 
-                                 parsed_message.position.latitude, parsed_message.position.longitude, parsed_message.position.depth);
-                        
-                        // Convert to Anchor format for trilateration
-                        let anchor = Anchor {
-                            id: parsed_message.anchor_id.to_string(),
-                            timestamp: raw_message.timestamp_received,
-                            position: Position {
-                                lat: parsed_message.position.latitude,
-                                lon: parsed_message.position.longitude,
-                                depth: parsed_message.position.depth,
-                            },
-                        };
-                        
-                        // Add to anchor list (keep only recent messages)
-                        anchor_messages.push(anchor.clone());
-                        
-                        // Keep only messages from last 10 seconds
-                        let current_time = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis() as u64;
-                        
-                        let before_cleanup = anchor_messages.len();
-                        anchor_messages.retain(|a| current_time - a.timestamp < 10000);
-                        let after_cleanup = anchor_messages.len();
-                        
-                        if before_cleanup != after_cleanup {
-                            println!("🧹 Cleaned up {} old anchor messages", before_cleanup - after_cleanup);
-                        }
-                        
-                        println!("📊 ANCHOR STATUS:");
-                        println!("   Active anchors: {}", anchor_messages.len());
-                        for (i, anchor) in anchor_messages.iter().enumerate() {
-                            let age_ms = current_time - anchor.timestamp;
-                            println!("   [{}] ID: {}, Age: {}ms, Pos: ({:.6}, {:.6}, {:.2})", 
-                                     i+1, anchor.id, age_ms, anchor.position.lat, anchor.position.lon, anchor.position.depth);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("❌ FAILED TO PARSE MESSAGE: {}", e);
-                        eprintln!("   Raw data: {:02X?}", &raw_message.data[..std::cmp::min(32, raw_message.data.len())]);
-                    }
-                }
-            }
-            Ok(None) => {
-                // No message available - this is normal, don't spam logs
-            }
-            Err(e) => {
-                eprintln!("Error reading message: {}", e);
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            }
-        }
-        
-        // Attempt positioning if we have enough anchors and enough time has passed
-        if anchor_messages.len() >= 3 && last_update.elapsed() >= update_duration {
-            println!("\n🧮 ATTEMPTING POSITION CALCULATION:");
-            println!("   Available anchors: {}", anchor_messages.len());
-            println!("   Time since last update: {:.1}s", last_update.elapsed().as_secs_f64());
-            
-            let current_time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            
-            println!("   Current timestamp: {} ms", current_time);
-            
-            match trilaterate(&anchor_messages, current_time) {
-                Ok((geodetic_pos, local_pos)) => {
-                    println!("\n🎯 === POSITION COMPUTED SUCCESSFULLY (Attempt {}) ===", positioning_attempts + 1);
-                    println!("📍 LOCAL POSITION (ENU Coordinates):");
-                    println!("   East:  {:.3} meters", local_pos.x);
-                    println!("   North: {:.3} meters", local_pos.y);
-                    println!("   Down:  {:.3} meters", local_pos.z);
-                    println!("🌍 GEODETIC POSITION (WGS84):");
-                    println!("   Latitude:  {:.8}°", geodetic_pos.lat);
-                    println!("   Longitude: {:.8}°", geodetic_pos.lon);
-                    println!("   Depth:     {:.3} meters", geodetic_pos.depth);
-                    println!("📊 COMPUTATION DETAILS:");
-                    println!("   Anchors used: {}", anchor_messages.len());
-                    println!("   Computation time: {} ms", current_time);
-                    
-                    // Calculate distances to each anchor for verification
-                    println!("📏 DISTANCES TO ANCHORS:");
-                    for anchor in &anchor_messages {
-                        let dx = (geodetic_pos.lat - anchor.position.lat) * 111320.0; // Rough conversion to meters
-                        let dy = (geodetic_pos.lon - anchor.position.lon) * 111320.0 * geodetic_pos.lat.to_radians().cos();
-                        let dz = geodetic_pos.depth - anchor.position.depth;
-                        let distance = (dx*dx + dy*dy + dz*dz).sqrt();
-                        println!("   To anchor {}: {:.2} meters", anchor.id, distance);
-                    }
-                    
-                    positioning_attempts += 1;
-                    if positioning_attempts >= max_attempts {
-                        println!("\n🏁 Reached maximum positioning attempts ({}), stopping.", max_attempts);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    println!("\n❌ POSITIONING FAILED:");
-                    println!("   Error: {}", e);
-                    println!("   Available anchors: {}", anchor_messages.len());
-                    println!("   This might be due to:");
-                    println!("   - Insufficient anchor coverage");
-                    println!("   - Poor anchor geometry");
-                    println!("   - Timing synchronization issues");
-                    println!("   - Message parsing errors");
-                }
-            }
-            
-            last_update = std::time::Instant::now();
-        } else if anchor_messages.len() < 3 {
-            // Show waiting status periodically
-            if positioning_attempts == 0 || last_update.elapsed().as_secs() >= 5 {
-                println!("\n⏳ WAITING FOR MORE ANCHORS:");
-                println!("   Current: {} anchors (need at least 3)", anchor_messages.len());
-                println!("   Time waiting: {:.1}s", last_update.elapsed().as_secs_f64());
-                if positioning_attempts == 0 {
-                    last_update = std::time::Instant::now(); // Reset timer for first status
-                }
-            }
-        }
-        
-        // Periodic status update
-        if last_status_log.elapsed().as_secs() >= 15 {
-            println!("\n📊 PERIODIC STATUS UPDATE:");
-            println!("   Runtime: {:.1}s", last_status_log.elapsed().as_secs_f64());
-            println!("   Active anchors: {}", anchor_messages.len());
-            println!("   Positioning attempts: {}", positioning_attempts);
-            println!("   Connection status: {}", if transceiver.is_connected() { "Connected ✅" } else { "Disconnected ❌" });
-            last_status_log = std::time::Instant::now();
-        }
-        
-        // Small delay to prevent busy waiting
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    }
-    
-    println!("Virtual receiver stopped.");
-    Ok(())
-}
-
 /// Demonstration of comprehensive error handling and graceful degradation
-pub fn error_handling_and_degradation_demo() {
+pub fn error_handling_and_degradation_demo() -> Result<(), Error> {
     use shared_positioning::{ErrorLogger, ErrorRecoveryManager, PositioningError, ErrorSeverity, ErrorContext, ConsoleLogHandler};
-    use graceful_degradation::{GracefulDegradationManager, OperatingMode};
     
     println!("=== ERROR HANDLING AND GRACEFUL DEGRADATION DEMO ===\n");
     
@@ -1016,86 +650,11 @@ pub fn error_handling_and_degradation_demo() {
     error_logger.add_output_handler(Box::new(ConsoleLogHandler::new(ErrorSeverity::Error)));
     
     let mut recovery_manager = ErrorRecoveryManager::new();
-    let mut degradation_manager = GracefulDegradationManager::new();
     
-    println!("1. NORMAL OPERATION (4 anchors)");
-    let base_time = 1723111199000u64;
-    let good_anchors = vec![
-        Anchor {
-            id: "001".to_string(),
-            timestamp: base_time + 986,
-            position: Position { lat: 32.12345, lon: 45.47675, depth: 0.0 },
-        },
-        Anchor {
-            id: "002".to_string(),
-            timestamp: base_time + 988,
-            position: Position { lat: 32.12365, lon: 45.47695, depth: 5.0 },
-        },
-        Anchor {
-            id: "003".to_string(),
-            timestamp: base_time + 988,
-            position: Position { lat: 32.12365, lon: 45.47655, depth: 10.0 },
-        },
-        Anchor {
-            id: "004".to_string(),
-            timestamp: base_time + 986,
-            position: Position { lat: 32.12385, lon: 45.47675, depth: 15.0 },
-        },
-    ];
+    println!("1. GRACEFUL DEGRADATION");
+    graceful_degradation::degradation_demo();
     
-    match degradation_manager.attempt_positioning(&good_anchors, base_time + 990) {
-        Ok(result) => {
-            println!("   Position: lat={:.6}, lon={:.6}, depth={:.2}m", 
-                     result.position.lat, result.position.lon, result.position.depth);
-            println!("   Mode: {:?}", result.operating_mode);
-            println!("   Accuracy: {:.2}m", result.accuracy_estimate.overall_accuracy_m);
-            if !result.warnings.is_empty() {
-                println!("   Warnings: {:?}", result.warnings);
-            }
-        }
-        Err(e) => println!("   Error: {}", e),
-    }
-    
-    println!("\n2. DEGRADED OPERATION (3 anchors - 2D mode)");
-    let degraded_anchors = vec![
-        good_anchors[0].clone(),
-        good_anchors[1].clone(),
-        good_anchors[2].clone(),
-    ];
-    
-    match degradation_manager.attempt_positioning(&degraded_anchors, base_time + 990) {
-        Ok(result) => {
-            println!("   Position: lat={:.6}, lon={:.6}, depth={:.2}m", 
-                     result.position.lat, result.position.lon, result.position.depth);
-            println!("   Mode: {:?}", result.operating_mode);
-            println!("   Accuracy: {:.2}m", result.accuracy_estimate.overall_accuracy_m);
-            if !result.warnings.is_empty() {
-                println!("   Warnings: {:?}", result.warnings);
-            }
-        }
-        Err(e) => println!("   Error: {}", e),
-    }
-    
-    println!("\n3. SEVERELY DEGRADED OPERATION (2 anchors - range/bearing mode)");
-    let minimal_anchors = vec![
-        good_anchors[0].clone(),
-        good_anchors[1].clone(),
-    ];
-    
-    match degradation_manager.attempt_positioning(&minimal_anchors, base_time + 990) {
-        Ok(result) => {
-            println!("   Position: lat={:.6}, lon={:.6}, depth={:.2}m", 
-                     result.position.lat, result.position.lon, result.position.depth);
-            println!("   Mode: {:?}", result.operating_mode);
-            println!("   Accuracy: {:.2}m", result.accuracy_estimate.overall_accuracy_m);
-            if !result.warnings.is_empty() {
-                println!("   Warnings: {:?}", result.warnings);
-            }
-        }
-        Err(e) => println!("   Error: {}", e),
-    }
-    
-    println!("\n4. ERROR HANDLING DEMONSTRATION");
+    println!("\n2. ERROR HANDLING DEMONSTRATION");
     
     // Simulate various errors
     let errors = vec![
@@ -1129,480 +688,22 @@ pub fn error_handling_and_degradation_demo() {
         error_logger.log_error(error.clone(), context.clone(), None);
     }
     
-    println!("\n5. SYSTEM HEALTH MONITORING");
-    let health = degradation_manager.get_system_health();
-    println!("   Overall status: {:?}", health.overall_status);
-    println!("   Performance metrics:");
-    println!("     Success rate: {:.1}%", health.performance_metrics.positioning_success_rate * 100.0);
-    println!("     Avg computation time: {:.1} ms", health.performance_metrics.average_computation_time_ms);
-    println!("     Avg accuracy: {:.2} m", health.performance_metrics.average_accuracy_m);
-    
-    println!("   Resource usage:");
-    println!("     Memory: {:.1}%", health.resource_usage.memory_usage_percent);
-    println!("     CPU: {:.1}%", health.resource_usage.cpu_usage_percent);
-    if let Some(battery) = health.resource_usage.battery_level_percent {
-        println!("     Battery: {:.1}%", battery);
-    }
-    
-    println!("\n6. PERFORMANCE STATISTICS");
-    let perf_stats = degradation_manager.get_performance_statistics();
-    println!("   Total attempts: {}", perf_stats.total_attempts);
-    println!("   Success rate: {:.1}%", perf_stats.success_rate * 100.0);
-    println!("   Average accuracy: {:.2} m", perf_stats.average_accuracy_m);
-    println!("   Average computation time: {:.1} ms", perf_stats.average_computation_time_ms);
-    
-    println!("\n7. ERROR STATISTICS");
+    println!("\n3. ERROR STATISTICS");
     let error_stats = error_logger.get_error_statistics();
     println!("   Total errors: {}", error_stats.total_errors);
     println!("   Error rate per hour: {:.1}", error_stats.error_rate_per_hour);
     
-    println!("\n8. RECOVERY STATISTICS");
+    println!("\n4. RECOVERY STATISTICS");
     let recovery_stats = recovery_manager.get_recovery_statistics();
     println!("   Recovery attempts: {}", recovery_stats.total_attempts);
     println!("   Success rate: {:.1}%", recovery_stats.success_rate * 100.0);
     println!("   Average recovery time: {:.1} ms", recovery_stats.average_recovery_time);
-}
-
-/// Demonstration of advanced positioning accuracy improvements
-pub fn advanced_positioning_demo() {
-    use advanced_positioning::{AdvancedPositioningEngine, enhanced_trilaterate};
-    
-    println!("=== ADVANCED POSITIONING ALGORITHMS DEMO ===\n");
-    
-    // Create test anchor data with some noise and 3D geometry
-    let base_time = 1723111199000u64;
-    let test_anchors = vec![
-        Anchor {
-            id: "001".to_string(),
-            timestamp: base_time + 986,
-            position: Position { lat: 32.12345, lon: 45.47675, depth: 0.0 },
-        },
-        Anchor {
-            id: "002".to_string(),
-            timestamp: base_time + 988,
-            position: Position { lat: 32.12365, lon: 45.47695, depth: 5.0 }, // Add depth variation
-        },
-        Anchor {
-            id: "003".to_string(),
-            timestamp: base_time + 988,
-            position: Position { lat: 32.12365, lon: 45.47655, depth: 10.0 }, // Add depth variation
-        },
-        Anchor {
-            id: "004".to_string(),
-            timestamp: base_time + 986,
-            position: Position { lat: 32.12385, lon: 45.47675, depth: 15.0 }, // Add depth variation
-        },
-        // Add a potential outlier anchor
-        Anchor {
-            id: "005".to_string(),
-            timestamp: base_time + 1200, // Much later timestamp (potential outlier)
-            position: Position { lat: 32.12400, lon: 45.47700, depth: 20.0 },
-        },
-    ];
-    
-    let receiver_time = base_time + 1000;
-    let reference_pos = &test_anchors[0].position;
-    
-    println!("1. STANDARD TRILATERATION (for comparison)");
-    match trilaterate(&test_anchors[0..4], receiver_time) {
-        Ok((pos, local_pos)) => {
-            println!("   Standard result: lat={:.6}, lon={:.6}, depth={:.2}m", 
-                     pos.lat, pos.lon, pos.depth);
-            println!("   Local position: east={:.2}m, north={:.2}m, down={:.2}m", 
-                     local_pos.x, local_pos.y, local_pos.z);
-        }
-        Err(e) => println!("   Standard trilateration failed: {}", e),
-    }
-    
-    println!("\n2. ENHANCED TRILATERATION WITH ADVANCED ALGORITHMS");
-    match enhanced_trilaterate(&test_anchors[0..4], receiver_time, reference_pos) {
-        Ok((pos, local_pos, uncertainty)) => {
-            println!("   Enhanced result: lat={:.6}, lon={:.6}, depth={:.2}m", 
-                     pos.lat, pos.lon, pos.depth);
-            println!("   Local position: east={:.2}m, north={:.2}m, down={:.2}m", 
-                     local_pos.x, local_pos.y, local_pos.z);
-            println!("   Uncertainty estimate: {:.3}m", uncertainty);
-        }
-        Err(e) => println!("   Enhanced trilateration failed: {}", e),
-    }
-    
-    println!("\n3. INDIVIDUAL ALGORITHM TESTING");
-    let mut engine = AdvancedPositioningEngine::new();
-    
-    // Test Maximum Likelihood Estimator
-    println!("   a) Maximum Likelihood Estimator:");
-    match engine.trilaterate_mle(&test_anchors[0..4], receiver_time, 1.0) {
-        Ok(result) => {
-            println!("      Position: east={:.2}m, north={:.2}m, down={:.2}m", 
-                     result.position.x, result.position.y, result.position.z);
-            println!("      Uncertainty: {:.3}m, Log-likelihood: {:.2}", 
-                     result.uncertainty, result.log_likelihood);
-            println!("      Iterations: {}", result.iterations);
-        }
-        Err(e) => println!("      MLE failed: {}", e),
-    }
-    
-    // Test Levenberg-Marquardt optimization
-    println!("   b) Levenberg-Marquardt Optimization:");
-    match engine.trilaterate_levenberg_marquardt(&test_anchors[0..4], receiver_time) {
-        Ok(result) => {
-            println!("      Position: east={:.2}m, north={:.2}m, down={:.2}m", 
-                     result.position.x, result.position.y, result.position.z);
-            println!("      Residual norm: {:.3}, Iterations: {}, Converged: {}", 
-                     result.residual_norm, result.iterations, result.converged);
-        }
-        Err(e) => println!("      LM optimization failed: {}", e),
-    }
-    
-    // Test Weighted Least Squares
-    println!("   c) Weighted Least Squares:");
-    match engine.trilaterate_weighted_least_squares(&test_anchors[0..4], receiver_time) {
-        Ok((position, uncertainty)) => {
-            println!("      Position: east={:.2}m, north={:.2}m, down={:.2}m", 
-                     position.x, position.y, position.z);
-            println!("      Uncertainty: {:.3}m", uncertainty);
-        }
-        Err(e) => println!("      Weighted LS failed: {}", e),
-    }
-    
-    // Test Robust Estimation (with outlier)
-    println!("   d) Robust Estimation (with potential outlier):");
-    match engine.trilaterate_robust(&test_anchors[0..4], receiver_time) {
-        Ok((position, uncertainty)) => {
-            println!("      Position: east={:.2}m, north={:.2}m, down={:.2}m", 
-                     position.x, position.y, position.z);
-            println!("      Uncertainty: {:.3}m", uncertainty);
-        }
-        Err(e) => println!("      Robust estimation failed: {}", e),
-    }
-    
-    println!("\n4. GDOP OPTIMIZATION AND ANALYSIS");
-    use advanced_positioning::{GDOPAnalyzer, GeometryQuality};
-    
-    let mut gdop_analyzer = GDOPAnalyzer::new();
-    
-    // Convert anchors to local coordinates for GDOP analysis
-    let anchor_positions: Vec<Vector3<f64>> = test_anchors[0..4].iter()
-        .map(|anchor| geodetic_to_local(&anchor.position, reference_pos))
-        .collect();
-    
-    // Estimate position for GDOP calculation (use centroid of anchors as initial estimate)
-    let estimated_position = {
-        let centroid = anchor_positions.iter().fold(Vector3::zeros(), |acc, pos| acc + pos) / anchor_positions.len() as f64;
-        Vector3::new(centroid.x + 10.0, centroid.y + 10.0, centroid.z + 5.0) // Offset from centroid
-    };
-    
-    // Calculate GDOP metrics
-    match gdop_analyzer.calculate_gdop(&anchor_positions, &estimated_position) {
-        Ok(gdop_result) => {
-            println!("   GDOP Analysis Results:");
-            println!("      GDOP: {:.2}", gdop_result.gdop);
-            println!("      PDOP: {:.2}", gdop_result.pdop);
-            println!("      HDOP: {:.2}", gdop_result.hdop);
-            println!("      VDOP: {:.2}", gdop_result.vdop);
-            println!("      Geometry Quality: {:?}", gdop_result.geometry_quality);
-            
-            // Test geometry quality assessment
-            match gdop_analyzer.assess_geometry_quality(&anchor_positions, &estimated_position) {
-                Ok(quality_score) => {
-                    println!("      Geometry Quality Score: {:.3} (0-1, higher is better)", quality_score);
-                }
-                Err(e) => println!("      Geometry assessment failed: {}", e),
-            }
-            
-            // Test position uncertainty estimation
-            match gdop_analyzer.estimate_position_uncertainty(&anchor_positions, &estimated_position, 0.5) {
-                Ok((overall_uncertainty, directional_uncertainty)) => {
-                    println!("      Position Uncertainty:");
-                    println!("         Overall: {:.2}m", overall_uncertainty);
-                    println!("         East: {:.2}m, North: {:.2}m, Down: {:.2}m", 
-                             directional_uncertainty.x, directional_uncertainty.y, directional_uncertainty.z);
-                }
-                Err(e) => println!("      Uncertainty estimation failed: {}", e),
-            }
-            
-            // Test algorithm selection
-            let recommended_algorithm = gdop_analyzer.select_algorithm_for_gdop(gdop_result.gdop);
-            println!("      Recommended Algorithm: {}", recommended_algorithm);
-        }
-        Err(e) => println!("   GDOP calculation failed: {}", e),
-    }
-    
-    // Test anchor selection optimization
-    println!("   Anchor Selection Optimization:");
-    match gdop_analyzer.select_optimal_anchors(&test_anchors[0..4], receiver_time, 3) {
-        Ok(selection_result) => {
-            println!("      Selected anchors: {:?}", selection_result.selected_anchors);
-            println!("      Expected GDOP: {:.2}", selection_result.gdop);
-            println!("      Expected accuracy: {:.2}m", selection_result.expected_accuracy);
-            println!("      Geometry quality: {:?}", selection_result.geometry_quality);
-        }
-        Err(e) => println!("      Anchor selection failed: {}", e),
-    }
-    
-    // Test GDOP-optimized trilateration
-    println!("   GDOP-Optimized Trilateration:");
-    match engine.trilaterate_with_gdop_optimization(&test_anchors[0..4], receiver_time) {
-        Ok((position, uncertainty, gdop_result)) => {
-            println!("      Position: east={:.2}m, north={:.2}m, down={:.2}m", 
-                     position.x, position.y, position.z);
-            println!("      Uncertainty: {:.3}m", uncertainty);
-            println!("      GDOP: {:.2}, Quality: {:?}", gdop_result.gdop, gdop_result.geometry_quality);
-        }
-        Err(e) => println!("      GDOP-optimized trilateration failed: {}", e),
-    }
-
-    println!("\n5. ADVANCED NOISE FILTERING AND SIGNAL PROCESSING");
-    use advanced_positioning::{SignalProcessor, EnvironmentalParams, WeightedMeasurement};
-    
-    let mut signal_processor = SignalProcessor::new();
-    
-    // Create test measurements with noise and multipath effects
-    let test_measurements = vec![
-        WeightedMeasurement {
-            anchor_position: Vector3::new(0.0, 0.0, 0.0),
-            measured_distance: 100.0,
-            weight: 1.0,
-            quality: 0.9,
-        },
-        WeightedMeasurement {
-            anchor_position: Vector3::new(100.0, 0.0, 5.0),
-            measured_distance: 105.2, // With some noise
-            weight: 1.0,
-            quality: 0.7,
-        },
-        WeightedMeasurement {
-            anchor_position: Vector3::new(0.0, 100.0, 10.0),
-            measured_distance: 98.5, // With some noise
-            weight: 1.0,
-            quality: 0.8,
-        },
-        WeightedMeasurement {
-            anchor_position: Vector3::new(100.0, 100.0, 15.0),
-            measured_distance: 142.8, // With multipath effect
-            weight: 1.0,
-            quality: 0.4, // Lower quality due to multipath
-        },
-    ];
-    
-    let signal_qualities = vec![0.9, 0.7, 0.8, 0.4];
-    
-    // Test adaptive noise filtering
-    println!("   Adaptive Noise Filtering:");
-    let filtered_measurements = signal_processor.adaptive_noise_filter(&test_measurements, &signal_qualities);
-    for (i, filtered) in filtered_measurements.iter().enumerate() {
-        println!("      Anchor {}: Original={:.1}m, Filtered={:.1}m, Confidence={:.2}, Multipath={}",
-                 i, test_measurements[i].measured_distance, filtered.filtered_range, 
-                 filtered.confidence, filtered.multipath_detected);
-    }
-    
-    // Test multipath detection and mitigation
-    println!("   Multipath Detection and Mitigation:");
-    let range_measurements = vec![100.0, 101.0, 99.5, 120.0, 102.0, 100.5]; // Spike at index 3
-    let timestamps = vec![1000, 1100, 1200, 1300, 1400, 1500];
-    let corrected_ranges = signal_processor.detect_and_mitigate_multipath(1, &range_measurements, &timestamps);
-    
-    for (i, (&original, &corrected)) in range_measurements.iter().zip(corrected_ranges.iter()).enumerate() {
-        println!("      Time {}: Original={:.1}m, Corrected={:.1}m, Difference={:.1}m",
-                 timestamps[i], original, corrected, original - corrected);
-    }
-    
-    // Test systematic error compensation
-    println!("   Systematic Error Compensation:");
-    let env_params = EnvironmentalParams {
-        sound_speed: 1520.0, // Slightly different from default
-        temperature: 20.0,
-        salinity: 32.0,
-        pressure: 2.0,
-        current_velocity: Vector3::new(0.1, 0.0, 0.0),
-    };
-    
-    let raw_measurements = vec![100.0, 150.0, 200.0, 250.0];
-    let anchor_positions = vec![
-        Vector3::new(0.0, 0.0, 0.0),
-        Vector3::new(100.0, 0.0, 5.0),
-        Vector3::new(0.0, 100.0, 10.0),
-        Vector3::new(100.0, 100.0, 15.0),
-    ];
-    
-    let compensated_measurements = signal_processor.compensate_systematic_errors(
-        &raw_measurements, &anchor_positions, &env_params
-    );
-    
-    for (i, (&raw, &compensated)) in raw_measurements.iter().zip(compensated_measurements.iter()).enumerate() {
-        println!("      Anchor {}: Raw={:.2}m, Compensated={:.2}m, Correction={:.3}m",
-                 i, raw, compensated, compensated - raw);
-    }
-    
-    // Test temporal jitter filtering
-    println!("   Temporal Jitter Filtering:");
-    let noisy_measurements = vec![100.0, 102.5, 99.8, 101.2, 100.3, 99.9, 100.7];
-    let mut filtered_values = Vec::new();
-    
-    for (i, &measurement) in noisy_measurements.iter().enumerate() {
-        let timestamp = 1000 + (i as u64 * 100);
-        let filtered = signal_processor.temporal_jitter_filter(0, measurement, timestamp);
-        filtered_values.push(filtered);
-        println!("      Step {}: Noisy={:.1}m, Filtered={:.1}m", i + 1, measurement, filtered);
-    }
-    
-    // Test signal quality weighting
-    println!("   Signal Quality Weighting:");
-    let test_ranges = vec![100.0, 105.0, 98.0, 142.0];
-    let test_qualities = vec![0.9, 0.7, 0.8, 0.3];
-    let weights = signal_processor.compute_signal_quality_weights(&test_ranges, &test_qualities);
-    
-    for (i, (&quality, &weight)) in test_qualities.iter().zip(weights.iter()).enumerate() {
-        println!("      Anchor {}: Quality={:.1}, Weight={:.3}", i, quality, weight);
-    }
-
-    println!("\n6. SUB-METER ACCURACY OPTIMIZATION");
-    use advanced_positioning::{SubMeterAccuracyOptimizer, AnchorCalibration, ClockCalibration};
-    
-    let mut sub_meter_optimizer = SubMeterAccuracyOptimizer::new(reference_pos.clone());
-    
-    // Add calibration data for improved accuracy
-    sub_meter_optimizer.add_anchor_calibration(0, AnchorCalibration {
-        position_offset: Vector3::new(0.05, -0.03, 0.02), // Small position corrections
-        range_bias: 0.1,  // 10cm range bias correction
-        uncertainty: 0.05, // 5cm uncertainty
-    });
-    
-    sub_meter_optimizer.add_anchor_calibration(1, AnchorCalibration {
-        position_offset: Vector3::new(-0.02, 0.04, -0.01),
-        range_bias: -0.08,
-        uncertainty: 0.04,
-    });
-    
-    sub_meter_optimizer.add_clock_calibration(0, ClockCalibration {
-        time_offset: 0.001,  // 1ms clock offset
-        drift_rate: 1e-6,    // 1 microsecond per second drift
-        uncertainty: 0.0005, // 0.5ms uncertainty
-    });
-    
-    // Test sub-meter optimization
-    println!("   High-Precision Positioning with Sub-Meter Optimization:");
-    
-    // Create high-quality test measurements
-    let high_precision_measurements = vec![
-        WeightedMeasurement {
-            anchor_position: Vector3::new(0.0, 0.0, 0.0),
-            measured_distance: 100.15,  // More precise measurements
-            weight: 1.0,
-            quality: 0.95,
-        },
-        WeightedMeasurement {
-            anchor_position: Vector3::new(100.0, 0.0, 5.0),
-            measured_distance: 105.23,
-            weight: 1.0,
-            quality: 0.92,
-        },
-        WeightedMeasurement {
-            anchor_position: Vector3::new(0.0, 100.0, 10.0),
-            measured_distance: 98.47,
-            weight: 1.0,
-            quality: 0.88,
-        },
-        WeightedMeasurement {
-            anchor_position: Vector3::new(100.0, 100.0, 15.0),
-            measured_distance: 142.13,
-            weight: 1.0,
-            quality: 0.85,
-        },
-    ];
-    
-    let high_precision_env = EnvironmentalParams {
-        sound_speed: 1518.5,  // More precise sound speed
-        temperature: 18.2,
-        salinity: 34.7,
-        pressure: 1.8,
-        current_velocity: Vector3::new(0.05, -0.02, 0.01),
-    };
-    
-    match sub_meter_optimizer.optimize_for_sub_meter_accuracy(
-        &high_precision_measurements, 
-        &high_precision_env, 
-        receiver_time
-    ) {
-        Ok(result) => {
-            println!("      Optimized Position:");
-            println!("         Local: east={:.3}m, north={:.3}m, down={:.3}m", 
-                     result.position.x, result.position.y, result.position.z);
-            println!("         Geodetic: lat={:.7}, lon={:.7}, depth={:.3}m", 
-                     result.geodetic_position.lat, result.geodetic_position.lon, result.geodetic_position.depth);
-            
-            println!("      Accuracy Estimate:");
-            println!("         Horizontal: {:.3}m (95% confidence)", result.accuracy_estimate.horizontal_accuracy);
-            println!("         Vertical: {:.3}m (95% confidence)", result.accuracy_estimate.vertical_accuracy);
-            println!("         Overall: {:.3}m (95% confidence)", result.accuracy_estimate.overall_accuracy);
-            
-            println!("      Accuracy Components:");
-            println!("         Measurement noise: {:.3}m", result.accuracy_estimate.accuracy_components.measurement_noise);
-            println!("         Geometric dilution: {:.3}m", result.accuracy_estimate.accuracy_components.geometric_dilution);
-            println!("         Systematic errors: {:.3}m", result.accuracy_estimate.accuracy_components.systematic_errors);
-            println!("         Environmental effects: {:.3}m", result.accuracy_estimate.accuracy_components.environmental_effects);
-            println!("         Calibration uncertainty: {:.3}m", result.accuracy_estimate.accuracy_components.calibration_uncertainty);
-            
-            println!("      Confidence Intervals (95%):");
-            println!("         East: [{:.3}, {:.3}]m", result.confidence_interval.east_95.0, result.confidence_interval.east_95.1);
-            println!("         North: [{:.3}, {:.3}]m", result.confidence_interval.north_95.0, result.confidence_interval.north_95.1);
-            println!("         Down: [{:.3}, {:.3}]m", result.confidence_interval.down_95.0, result.confidence_interval.down_95.1);
-            
-            println!("      Validation Status: {:?}", result.validation_status);
-            
-            println!("      Applied Corrections:");
-            println!("         Sound speed: {:.3}m", result.correction_summary.sound_speed_correction);
-            println!("         Temperature: {:.3}m", result.correction_summary.temperature_correction);
-            println!("         Pressure: {:.3}m", result.correction_summary.pressure_correction);
-            println!("         Clock bias: {:.3}m", result.correction_summary.clock_bias_correction);
-            println!("         Systematic bias: {:.3}m", result.correction_summary.systematic_bias_correction);
-            println!("         Total correction magnitude: {:.3}m", result.correction_summary.total_correction_magnitude);
-            
-            // Check if sub-meter accuracy achieved
-            if result.accuracy_estimate.overall_accuracy < 1.0 {
-                println!("      ✓ SUB-METER ACCURACY ACHIEVED!");
-            } else {
-                println!("      ⚠ Sub-meter accuracy not achieved (accuracy: {:.3}m)", result.accuracy_estimate.overall_accuracy);
-            }
-        }
-        Err(e) => println!("      Sub-meter optimization failed: {}", e),
-    }
-
-    println!("\n7. KALMAN FILTERING DEMONSTRATION");
-    let mut filter_engine = AdvancedPositioningEngine::new();
-    
-    // Simulate a sequence of position measurements
-    let measurements = vec![
-        (Vector3::new(10.0, 20.0, 5.0), 1.0, base_time + 1000),
-        (Vector3::new(10.2, 20.1, 5.1), 1.2, base_time + 1100),
-        (Vector3::new(10.1, 19.9, 4.9), 0.8, base_time + 1200),
-        (Vector3::new(10.3, 20.2, 5.2), 1.5, base_time + 1300),
-        (Vector3::new(9.9, 19.8, 4.8), 0.9, base_time + 1400),
-    ];
-    
-    println!("   Kalman filter smoothing results:");
-    for (i, (measurement, uncertainty, timestamp)) in measurements.iter().enumerate() {
-        let filtered = filter_engine.update_kalman_filter(*measurement, *uncertainty, *timestamp);
-        filter_engine.add_position_measurement(*measurement, *uncertainty, *timestamp, 4, 0.8);
-        
-        println!("      Step {}: Raw=({:.1}, {:.1}, {:.1}), Filtered=({:.1}, {:.1}, {:.1})", 
-                 i + 1,
-                 measurement.x, measurement.y, measurement.z,
-                 filtered.x, filtered.y, filtered.z);
-    }
-    
-    // Test temporal filtering
-    if let Some(temporal_filtered) = filter_engine.get_filtered_position(base_time + 1500) {
-        println!("   Temporal filtered position: ({:.1}, {:.1}, {:.1})", 
-                 temporal_filtered.x, temporal_filtered.y, temporal_filtered.z);
-    }
-    
-    println!("\n=== Advanced positioning algorithms demonstration complete ===");
+    Ok(())
 }
 
 /// Demonstration of performance monitoring and optimization features
-pub fn performance_optimization_demo() {
-    use performance_monitor::{PerformanceMonitor, PerformanceConstraints};
+pub fn performance_optimization_demo() -> Result<(), Error> {
+    use performance_monitor::{MemoryTracker, PerformanceConstraints, PerformanceMetrics, PerformanceMonitor, TimingProfiler};
     use optimization_cache::OptimizationManager;
     
     println!("=== PERFORMANCE OPTIMIZATION DEMO ===\n");
@@ -1619,67 +720,39 @@ pub fn performance_optimization_demo() {
     println!("   - Max memory usage: {} KB", monitor.constraints.max_memory_usage_bytes / 1024);
     println!("   - Min update rate: {:.1} Hz\n", monitor.constraints.min_update_rate_hz);
     
-    // Create test anchor data
-    let base_time = 1723111199000u64;
-    CompactAnchorMessage::set_base_timestamp(base_time);
-    
-    let test_anchors = vec![
-        Anchor {
-            id: "001".to_string(),
-            timestamp: base_time + 986,
-            position: Position { lat: 32.12345, lon: 45.47675, depth: 0.0 },
-        },
-        Anchor {
-            id: "002".to_string(),
-            timestamp: base_time + 988,
-            position: Position { lat: 32.12365, lon: 45.47695, depth: 0.0 },
-        },
-        Anchor {
-            id: "003".to_string(),
-            timestamp: base_time + 988,
-            position: Position { lat: 32.12365, lon: 45.47655, depth: 0.0 },
-        },
-        Anchor {
-            id: "004".to_string(),
-            timestamp: base_time + 986,
-            position: Position { lat: 32.12385, lon: 45.47675, depth: 0.0 },
-        },
-    ];
+    let test_anchors = sample_anchors()?;
     
     println!("2. RUNNING PERFORMANCE TESTS");
     
-    // Test multiple positioning calculations with monitoring
+    let mut memory_tracker = MemoryTracker::new();
+    let mut profiler = TimingProfiler::new();
+    profiler.start();
     for i in 0..10 {
-        let receiver_time = base_time + 1000 + (i * 100);
-        
         // Add some anchor data to cache
-        for (j, anchor) in test_anchors.iter().enumerate() {
-            let compact_msg = CompactAnchorMessage::new(
-                (j + 1) as u16, 
-                anchor.timestamp + (i * 10), 
-                anchor.position.lat, 
-                anchor.position.lon, 
-                anchor.position.depth, 
-                255 - (i as u8)
-            );
-            optimizer.anchor_cache.insert((j + 1) as u16, compact_msg);
+        for (id, anchor) in (1u16..).zip(&test_anchors) {
+            let Position { lat, lon, depth } = anchor.position;
+            if let Some(message) = CompactAnchorMessage::new(id, anchor.timestamp, lat, lon, depth, 255) {
+                optimizer.anchor_cache.insert(id, message);
+            }
         }
         
-        // Perform trilateration with monitoring
-        monitor.start_operation("trilateration");
-        let result = trilaterate_with_monitoring(&test_anchors, receiver_time, Some(&mut monitor));
-        let duration = monitor.end_operation("trilateration");
-        
-        if let Ok((pos, _)) = result {
-            println!("   Test {}: Position calculated in {:.2} ms - lat={:.6}, lon={:.6}", 
-                     i + 1, 
-                     duration.map_or(0.0, |d| d.as_secs_f64() * 1000.0),
-                     pos.lat, pos.lon);
-        }
-        
-        // Simulate some processing delay
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let observations = observe(&test_anchors, SAMPLE_TIME_MS);
+        memory_tracker.track_allocation("observations", std::mem::size_of_val(observations.as_slice()));
+        let start = std::time::Instant::now();
+        let fix = solver::solve(&observations, None, &SolverConfig::default())?;
+        let metrics = PerformanceMetrics {
+            computation_time_ms: start.elapsed().as_secs_f64() * 1000.0,
+            memory_usage_bytes: memory_tracker.get_peak_usage(),
+            operation_count: 1,
+            timestamp: start,
+        };
+        profiler.checkpoint(&format!("position {}", i + 1));
+        println!("   Test {}: Position calculated in {:.2} ms - lat={:.6}, lon={:.6}", 
+                 i + 1, metrics.computation_time_ms, fix.latitude, fix.longitude);
+        monitor.record_metrics(metrics);
     }
+    println!("{}", profiler.generate_report());
+    println!("{}", memory_tracker.generate_report());
     
     println!("\n3. PERFORMANCE STATISTICS");
     let stats = monitor.get_statistics();
@@ -1754,428 +827,332 @@ pub fn performance_optimization_demo() {
     println!("   Second access (cached): {}", lazy_calculation.get());
     
     println!("\n=== PERFORMANCE OPTIMIZATION DEMO COMPLETE ===");
+    Ok(())
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-    
-    match cli.command {
-        Some(ReceiverCommand::Virtual { channel, id, update_interval, max_attempts }) => {
-            run_virtual_receiver(channel, id, update_interval, max_attempts).await
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
         }
-        
-        Some(ReceiverCommand::Json { json_file, receiver_timestamp }) => {
-            let json_data = std::fs::read_to_string(&json_file)?;
-            let anchors_json: AnchorsJson = serde_json::from_str(&json_data)?;
+    }
+}
 
-            match trilaterate(&anchors_json.anchors, receiver_timestamp) {
-                Ok((geodetic_pos, local_pos)) => {
-                    println!(
-                        "Estimated receiver position (local END): x={:.2} m east, y={:.2} m north, z={:.2} m down",
-                        local_pos.x, local_pos.y, local_pos.z
-                    );
-                    println!(
-                        "Estimated receiver position (lat/lon/depth): lat={:.6}, lon={:.6}, depth={:.2} m",
-                        geodetic_pos.lat, geodetic_pos.lon, geodetic_pos.depth
-                    );
-                }
-                Err(e) => {
-                    eprintln!("Error during trilateration: {}", e);
-                    return Err(e.into());
-                }
+async fn run(cli: Cli) -> Result<(), Error> {
+    match cli.command {
+        Some(ReceiverCommand::Virtual {
+            channel, id, update_interval, max_attempts, max_age, host, port, sim_position, solver,
+        }) => {
+            let options = live::LiveOptions {
+                server: ipc_client::IpcServer { host, port },
+                channel,
+                receiver_id: id,
+                update_interval: Duration::from_secs(update_interval),
+                max_attempts,
+                max_age: Duration::from_secs(max_age),
+                sim_position,
+                depth: solver.depth(),
+                config: solver.config()?,
+            };
+            if let Some(text) = solver.describe_sound_speed(&options.config) {
+                print!("{text}");
             }
-            Ok(())
+            live::run(options).await?;
         }
         
-        Some(ReceiverCommand::EmbeddedDemo) => {
-            embedded_positioning_demo();
-            Ok(())
+        Some(ReceiverCommand::Json { json_file, receiver_timestamp, solver }) => {
+            println!("{}", position_from_json(&json_file, receiver_timestamp, &solver)?);
         }
         
-        Some(ReceiverCommand::PerformanceDemo) => {
-            performance_optimization_demo();
-            Ok(())
-        }
+        Some(ReceiverCommand::EmbeddedDemo) => embedded_positioning_demo()?,
+        
+        Some(ReceiverCommand::PerformanceDemo) => performance_optimization_demo()?,
         
         Some(ReceiverCommand::AccuracyValidation) => {
             println!("Running comprehensive accuracy validation tests...");
             let validator = accuracy_validation::AccuracyValidator::new().with_trials(200);
             let results = validator.run_validation();
-            let report = validator.generate_report(&results);
-            println!("{}", report);
-            
-            // Check if minimum requirements are met
-            let passing_configs = results.iter().filter(|r| r.meets_requirement).count();
-            if passing_configs == 0 {
-                eprintln!("ERROR: No configurations meet the 1.0m accuracy requirement!");
-                return Err("Accuracy validation failed".into());
+            println!("{}", validator.generate_report(&results));
+            if !accuracy_validation::passes(&results) {
+                return Err("accuracy validation failed".into());
             }
-            
             println!("Accuracy validation completed successfully!");
-            Ok(())
         }
         
-        Some(ReceiverCommand::MessageParsingDemo) => {
-            message_parsing_system_demo();
-            Ok(())
-        }
+        Some(ReceiverCommand::MessageParsingDemo) => message_parsing_system_demo(),
         
-        Some(ReceiverCommand::TransceiverDemo) => {
-            transceiver_communication_demo();
-            Ok(())
-        }
+        Some(ReceiverCommand::TransceiverDemo) => transceiver_communication_demo(),
         
-        Some(ReceiverCommand::AdvancedPositioningDemo) => {
-            advanced_positioning_demo();
-            Ok(())
-        }
+        Some(ReceiverCommand::ErrorHandlingDemo) => error_handling_and_degradation_demo()?,
         
-        Some(ReceiverCommand::ErrorHandlingDemo) => {
-            error_handling_and_degradation_demo();
-            Ok(())
-        }
-        
-        Some(ReceiverCommand::VirtualReceiverDemo) => {
-            virtual_receiver_demo::virtual_receiver_demo().await
-        }
+        Some(ReceiverCommand::VirtualReceiverDemo) => virtual_receiver_demo::virtual_receiver_demo()?,
         
         None => {
             // Default behavior - show help
             println!("Use --help to see available commands");
             println!("Examples:");
-            println!("  receiver virtual --channel my_channel");
+            println!("  receiver virtual --channel my_channel --sim-position 32.124,45.478,60");
             println!("  receiver json anchors.json 1723111199990");
             println!("  receiver embedded-demo");
-            Ok(())
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared_positioning::geodesy::slant_range_m;
+    use shared_positioning::{GeometryIssue, PositioningError};
+
+    const RECEIVER: GeodeticPosition = SAMPLE_POSITION;
+
+    fn anchors(positions: &[(f64, f64, f64)]) -> Vec<Anchor> {
+        positions
+            .iter()
+            .enumerate()
+            .map(|(i, &(lat, lon, depth))| {
+                let position = GeodeticPosition { latitude: lat, longitude: lon, depth };
+                let travel_ms = slant_range_m(&position, &RECEIVER) / 1500.0 * 1000.0;
+                Anchor {
+                    id: format!("{:03}", i + 1),
+                    timestamp: SAMPLE_TIME_MS - travel_ms.round() as u64,
+                    position: Position { lat, lon, depth },
+                }
+            })
+            .collect()
+    }
+
+    fn position(anchors: &[Anchor], depth: Option<DepthReading>) -> Result<PositionFix, PositioningError> {
+        solver::solve(&observe(anchors, SAMPLE_TIME_MS), depth, &SolverConfig::default())
+    }
+
+    fn assert_within_accuracy(fix: &PositionFix) {
+        let fixed = GeodeticPosition { latitude: fix.latitude, longitude: fix.longitude, depth: RECEIVER.depth };
+        assert!(slant_range_m(&fixed, &RECEIVER) <= fix.horizontal_accuracy_m, "{fix:?}");
+        if let Some(depth) = fix.depth_m {
+            assert!((depth - RECEIVER.depth).abs() <= fix.vertical_accuracy_m, "{fix:?}");
+        }
+    }
 
     #[test]
     fn test_trilateration_with_hardcoded_data() {
-        let json_data = r#"
-        {
-          "anchors": [
-            {
-              "id": "001",
-              "timestamp": 1723111199986,
-              "position": {
-                "lat": 32.12345,
-                "long": 45.47675,
-                "depth": 0.0
-              }
-            },
-            {
-              "id": "002",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12365,
-                "long": 45.47695,
-                "depth": 0.0
-              }
-            },
-            {
-              "id": "003",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12365,
-                "long": 45.47655,
-                "depth": 0.0
-              }
-            },
-            {
-              "id": "004",
-              "timestamp": 1723111199986,
-              "position": {
-                "lat": 32.12385,
-                "long": 45.47675,
-                "depth": 0.0
-              }
-            }
-          ]
+        let anchors = sample_anchors().unwrap();
+        // The sample is what a receiver at the documented position hears
+        let expected = self::anchors(
+            &anchors.iter().map(|a| (a.position.lat, a.position.lon, a.position.depth)).collect::<Vec<_>>(),
+        );
+        for (anchor, expected) in anchors.iter().zip(&expected) {
+            assert_eq!((&anchor.id, anchor.timestamp), (&expected.id, expected.timestamp));
         }
-        "#;
-
-        let anchors_json: AnchorsJson = serde_json::from_str(json_data).unwrap();
-        let receiver_time_ms: u64 = 1723111200000;
-
-        let result = trilaterate(&anchors_json.anchors, receiver_time_ms);
-        assert!(result.is_ok());
-
-        let (geodetic_pos, local_pos) = result.unwrap();
-
-        // Debug output
-        println!(
-            "Test 1 - Local position: x={:.2} m east, y={:.2} m north, z={:.2} m down",
-            local_pos.x, local_pos.y, local_pos.z
-        );
-        println!(
-            "Test 1 - Geodetic position: lat={:.6}, lon={:.6}, depth={:.2} m",
-            geodetic_pos.lat, geodetic_pos.lon, geodetic_pos.depth
-        );
-
-        // Check local position
-        assert!((local_pos.x - 0.00).abs() < 1e-2);
-        assert!((local_pos.y - 22.07).abs() < 1e-2);
-        assert!((local_pos.z - 0.00).abs() < 1e-2);
-
-        // Check geodetic position
-        assert!((geodetic_pos.lat - 32.123649).abs() < 1e-6);
-        assert!((geodetic_pos.lon - 45.476750).abs() < 1e-6);
-        assert!((geodetic_pos.depth - 0.00).abs() < 1e-2);
+        let fix = position(&anchors, None).unwrap();
+        assert_within_accuracy(&fix);
+        // Rounding to 1 ms is worth 0.75 m per range
+        assert!(fix.horizontal_accuracy_m < 5.0, "{fix:?}");
+        assert!(fix.depth_m.is_some(), "{fix:?}");
+        assert!(fix.excluded_anchors.is_empty());
     }
 
     #[test]
     fn test_trilateration_2() {
-        let json_data = r#"
-        {
-          "anchors": [
-            {
-              "id": "001",
-              "timestamp": 1723111199986,
-              "position": {
-                "lat": 32.12345,
-                "long": 45.47675,
-                "depth": 6.5
-              }
-            },
-            {
-              "id": "002",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12365,
-                "long": 45.47695,
-                "depth": 15.0
-              }
-            },
-            {
-              "id": "003",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12365,
-                "long": 45.47655,
-                "depth": 25.0
-              }
-            },
-            {
-              "id": "004",
-              "timestamp": 1723111199986,
-              "position": {
-                "lat": 32.12385,
-                "long": 45.47675,
-                "depth": 12.6
-              }
-            }
-          ]
-        }
-        "#;
-
-        let anchors_json: AnchorsJson = serde_json::from_str(json_data).unwrap();
-        let receiver_time_ms: u64 = 1723111200000;
-
-        let result = trilaterate(&anchors_json.anchors, receiver_time_ms);
-        assert!(result.is_ok());
-
-        let (geodetic_pos, local_pos) = result.unwrap();
-
-        println!(
-            "Estimated receiver position (local END): x={:.2} m east, y={:.2} m north, z={:.2} m down",
-            local_pos.x, local_pos.y, local_pos.z
-        );
-        println!(
-            "Estimated receiver position (lat/lon/depth): lat={:.6}, lon={:.6}, depth={:.2} m",
-            geodetic_pos.lat, geodetic_pos.lon, geodetic_pos.depth
-        );
-
-        // Check local position
-        assert!((local_pos.x - -1.46).abs() < 1e-2);
-        assert!((local_pos.y - 21.55).abs() < 1e-2);
-        assert!((local_pos.z - 14.50).abs() < 1e-2);
-
-        // Check geodetic position
-        assert!((geodetic_pos.lat - 32.123644).abs() < 1e-6);
-        assert!((geodetic_pos.lon - 45.476735).abs() < 1e-6);
-        assert!((geodetic_pos.depth - 14.50).abs() < 1e-2);
+        // Anchors at different depths, with a pressure sensor
+        let anchors =
+            anchors(&[(32.1205, 45.4735, 6.5), (32.1210, 45.4830, 15.0), (32.1280, 45.4825, 25.0), (32.1275, 45.4730, 12.6)]);
+        let fix = position(&anchors, Some(DepthReading { depth_m: 60.4, sigma_m: 0.5 })).unwrap();
+        assert_within_accuracy(&fix);
+        assert!((fix.depth_m.unwrap() - 60.0).abs() < 1.0, "{fix:?}");
     }
 
     #[test]
     fn test_trilateration_nearly_collinear_anchors() {
-        // Test case with anchors that are nearly collinear (along a line)
-        // Should still produce a result but with reduced accuracy
-        let json_data = r#"
-        {
-          "anchors": [
-            {
-              "id": "001",
-              "timestamp": 1723111199986,
-              "position": {
-                "lat": 32.12345,
-                "long": 45.47675,
-                "depth": 0.0
-              }
-            },
-            {
-              "id": "002",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12346,
-                "long": 45.47676,
-                "depth": 0.0
-              }
-            },
-            {
-              "id": "003",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12347,
-                "long": 45.47677,
-                "depth": 0.0
-              }
-            },
-            {
-              "id": "004",
-              "timestamp": 1723111199986,
-              "position": {
-                "lat": 32.12348,
-                "long": 45.47678,
-                "depth": 0.0
-              }
-            }
-          ]
-        }
-        "#;
-
-        let anchors_json: AnchorsJson = serde_json::from_str(json_data).unwrap();
-        let receiver_time_ms: u64 = 1723111200000;
-
-        let result = trilaterate(&anchors_json.anchors, receiver_time_ms);
-        
-        // Should produce a result even with nearly collinear anchors
-        assert!(result.is_ok());
-        
-        let (geodetic_pos, local_pos) = result.unwrap();
-        
-        println!(
-            "Nearly collinear anchors result: lat={:.6}, lon={:.6}, depth={:.2} m",
-            geodetic_pos.lat, geodetic_pos.lon, geodetic_pos.depth
+        // Everything on one side of the line has a mirror image on the other
+        let anchors =
+            anchors(&[(32.1200, 45.4700, 0.0), (32.1220, 45.4721, 0.0), (32.1240, 45.4739, 0.0), (32.1260, 45.4760, 0.0)]);
+        let error = position(&anchors, None).unwrap_err();
+        assert!(
+            matches!(error, PositioningError::DegenerateGeometry { geometry_type: GeometryIssue::Collinear, .. }),
+            "{error}"
         );
-        println!(
-            "Local coordinates: x={:.2} m east, y={:.2} m north, z={:.2} m down",
-            local_pos.x, local_pos.y, local_pos.z
-        );
-        
-        // For nearly collinear anchors, we expect reduced accuracy (5-10 meters)
-        // Check that the result is within reasonable bounds of the anchor area
-        let anchor_center_lat = 32.123465; // Average of anchor latitudes
-        let anchor_center_lon = 45.476765; // Average of anchor longitudes
-        
-        // Allow up to ~10 meters error (roughly 0.0001 degrees)
-        assert!((geodetic_pos.lat - anchor_center_lat).abs() < 0.0001);
-        assert!((geodetic_pos.lon - anchor_center_lon).abs() < 0.0001);
-        assert!(geodetic_pos.depth.abs() < 10.0);
     }
 
     #[test]
     fn test_trilateration_three_anchors_only() {
-        // Test case with only 3 anchors (one signal blocked by terrain)
-        // Should produce 2D solution with estimated depth
-        let json_data = r#"
-        {
-          "anchors": [
-            {
-              "id": "001",
-              "timestamp": 1723111199986,
-              "position": {
-                "lat": 32.12345,
-                "long": 45.47675,
-                "depth": 5.0
-              }
-            },
-            {
-              "id": "002",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12365,
-                "long": 45.47695,
-                "depth": 10.0
-              }
-            },
-            {
-              "id": "003",
-              "timestamp": 1723111199988,
-              "position": {
-                "lat": 32.12365,
-                "long": 45.47655,
-                "depth": 15.0
-              }
-            }
-          ]
+        let anchors = anchors(&[(32.1205, 45.4735, 5.0), (32.1210, 45.4830, 10.0), (32.1280, 45.4780, 15.0)]);
+        let fix = position(&anchors, Some(DepthReading { depth_m: 59.8, sigma_m: 0.5 })).unwrap();
+        assert_within_accuracy(&fix);
+        assert_eq!(fix.residuals_m.len(), 3);
+    }
+
+    #[test]
+    fn observe_uses_signed_travel_times() {
+        let mut anchors = anchors(&[(32.1205, 45.4735, 5.0)]);
+        anchors[0].timestamp = SAMPLE_TIME_MS + 2;
+        let observation = &observe(&anchors, SAMPLE_TIME_MS)[0];
+        assert_eq!(observation.travel_time_s, -0.002);
+        assert_eq!((observation.id.as_str(), observation.age_s), ("001", 0.0));
+    }
+
+    #[test]
+    fn fix_description_is_complete() {
+        let mut fix = position(&sample_anchors().unwrap(), None).unwrap();
+        let text = describe_fix(&fix);
+        for expected in ["Position: lat=32.12", "Depth: ", "95 %", "condition number", "HDOP", "VDOP", "redundancy 2", "005 "] {
+            assert!(text.contains(expected), "{expected} missing in {text}");
         }
-        "#;
+        assert!(!text.contains("not determined") && !text.contains("Excluded"));
+        assert!(text.contains(&format!("faulty: {:.1} m\n", fix.single_fault_horizontal_m)), "{text}");
+        fix.single_fault_horizontal_m = f64::INFINITY;
+        fix.depth_m = None;
+        fix.excluded_anchors = vec!["009".to_string()];
+        fix.warnings = vec!["careful".to_string()];
+        let text = describe_fix(&fix);
+        for expected in ["Depth: not determined", "one anchor is faulty: cannot be determined", "Excluded anchors: 009", "Warning: careful"] {
+            assert!(text.contains(expected), "{expected} missing in {text}");
+        }
+    }
 
-        let anchors_json: AnchorsJson = serde_json::from_str(json_data).unwrap();
-        let receiver_time_ms: u64 = 1723111200000;
+    fn json_options(arguments: &[&str]) -> SolverOptions {
+        let cli = Cli::try_parse_from(["receiver", "json", "f", "1"].iter().chain(arguments)).unwrap();
+        match cli.command {
+            Some(ReceiverCommand::Json { solver, .. }) => solver,
+            _ => panic!("wrong command"),
+        }
+    }
 
-        let result = trilaterate(&anchors_json.anchors, receiver_time_ms);
+    #[test]
+    fn solver_options_reach_the_solver() {
+        let options = json_options(&[]);
+        assert_eq!(options.config().unwrap(), SolverConfig::default());
+        assert_eq!(options.depth(), None);
         
-        // Should produce a result with 3 anchors
-        assert!(result.is_ok());
+        let options = json_options(&["--depth", "12.5", "--sound-speed", "1480"]);
+        assert_eq!(options.config().unwrap(), SolverConfig::with_measured_sound_speed(1480.0));
+        assert_eq!(options.depth(), Some(DepthReading { depth_m: 12.5, sigma_m: 0.5 }));
         
-        let (geodetic_pos, local_pos) = result.unwrap();
+        let options = json_options(&[
+            "--depth", "12.5", "--depth-sigma", "0.2", "--sound-speed-sigma", "5", "--anchor-sigma", "3", "--clock-sigma-ms", "7",
+        ]);
+        assert_eq!(options.depth().unwrap().sigma_m, 0.2);
+        let expected = SolverConfig {
+            sound_speed_sigma_mps: 5.0, anchor_sigma_m: 3.0, clock_sigma_s: 0.007, ..SolverConfig::default()
+        };
+        assert_eq!(options.config().unwrap(), expected);
         
-        println!(
-            "3-anchor result: lat={:.6}, lon={:.6}, depth={:.2} m",
-            geodetic_pos.lat, geodetic_pos.lon, geodetic_pos.depth
-        );
-        println!(
-            "Local coordinates: x={:.2} m east, y={:.2} m north, z={:.2} m down",
-            local_pos.x, local_pos.y, local_pos.z
-        );
+        let expected = SolverConfig { max_receiver_speed_mps: 2.0, ..SolverConfig::default() };
+        assert_eq!(json_options(&["--max-speed", "2"]).config().unwrap(), expected);
+    }
+
+    #[test]
+    fn temperature_and_salinity_give_the_sound_speed() {
+        let config = |arguments: &[&str]| json_options(arguments).config().unwrap();
+        // Tropical sea water, cold fresh water: values of Mackenzie and of pure water tables
+        let warm = config(&["--water-temp", "25", "--salinity", "35"]);
+        assert!((warm.sound_speed_mps - 1534.4).abs() < 1.0, "{warm:?}");
+        assert!((5.0..15.0).contains(&warm.sound_speed_sigma_mps), "{warm:?}");
+        let lake = config(&["--water-temp", "10", "--salinity", "0"]);
+        assert!((lake.sound_speed_mps - 1447.3).abs() < 1.0, "{lake:?}");
         
-        // Check that lat/lon are reasonable (similar to 4-anchor test but may be less accurate)
-        // The depth should be approximately the weighted average of anchor depths
-        assert!((local_pos.x - 0.00).abs() < 5.0); // Allow more error for 3-anchor case
-        assert!((local_pos.y - 22.0).abs() < 5.0);
+        // Both ways to state the error
+        let precise = config(&["--water-temp", "25", "--salinity", "35", "--water-temp-sigma", "0.5"]);
+        assert!(precise.sound_speed_sigma_mps < 3.0, "{precise:?}");
+        let stated = config(&["--water-temp", "25", "--salinity", "35", "--sound-speed-sigma", "9"]);
+        assert_eq!(stated.sound_speed_sigma_mps, 9.0);
+        // The pressure raises the speed by 0.8 m/s for a receiver at 100 m
+        let deep = config(&["--water-temp", "25", "--salinity", "35", "--depth", "100"]);
+        assert!((deep.sound_speed_mps - warm.sound_speed_mps - 0.8).abs() < 1e-9, "{deep:?}");
         
-        // Depth should be somewhere between min and max anchor depths
-        assert!(geodetic_pos.depth >= 5.0 && geodetic_pos.depth <= 15.0);
-        
-        // Check geodetic position is in reasonable range
-        assert!((geodetic_pos.lat - 32.1236).abs() < 0.0001);
-        assert!((geodetic_pos.lon - 45.4768).abs() < 0.0001);
+        for bad in [
+            &["--water-temp", "25"][..],
+            &["--salinity", "35"],
+            &["--water-temp-sigma", "1"],
+            &["--water-temp", "25", "--salinity", "35", "--sound-speed", "1500"],
+            &["--water-temp", "25", "--salinity", "35", "--water-temp-sigma", "1", "--sound-speed-sigma", "4"],
+        ] {
+            assert!(Cli::try_parse_from(["receiver", "json", "f", "1"].iter().chain(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn command_line_is_checked() {
+        let sim = |text: &str| Cli::try_parse_from(["receiver", "virtual", "--sim-position", text]);
+        match sim("-33.5, 151.2,20").unwrap().command {
+            Some(ReceiverCommand::Virtual { sim_position, .. }) => assert_eq!(
+                sim_position,
+                Some(GeodeticPosition { latitude: -33.5, longitude: 151.2, depth: 20.0 })
+            ),
+            _ => panic!("wrong command"),
+        }
+        for bad in ["1,2", "1,2,3,4", "a,2,3", "91,0,0", "0,181,0", "0,0,-1", "NaN,0,0"] {
+            assert!(sim(bad).is_err(), "{bad}");
+        }
+        for bad in [["--update-interval", "0"], ["--max-attempts", "0"], ["--max-age", "0"], ["--port", "65536"]] {
+            assert!(Cli::try_parse_from(["receiver", "virtual"].iter().chain(&bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Regression: the default age limit was equal to the default interval, so
+    /// beacons were missing whenever a signal was a little late.
+    #[test]
+    fn default_max_age_bridges_the_default_interval() {
+        let Some(ReceiverCommand::Virtual { max_age, solver, .. }) =
+            Cli::try_parse_from(["receiver", "virtual"]).unwrap().command
+        else {
+            panic!("wrong command")
+        };
+        let beacon = beacon_emulator::EmulatorConfigManager::create_default_beacon_config();
+        let interval_s = beacon.transmission.interval_ms / 1000;
+        assert!(max_age > interval_s as u64, "{max_age} {interval_s}");
+        // Shortly before the next signals the position must still be usable
+        let mut observations = observe(&sample_anchors().unwrap(), SAMPLE_TIME_MS);
+        observations.iter_mut().for_each(|o| o.age_s = interval_s as f64 + 0.5);
+        solver::solve(&observations, None, &solver.config().unwrap()).unwrap();
     }
 
     #[test]
     fn test_fixed_point_arithmetic() {
         // Test basic fixed-point operations
-        let a = FixedPoint32::new(3.5, 16);
-        let b = FixedPoint32::new(2.25, 16);
+        let a = FixedPoint32::new(3.5, 16).unwrap();
+        let b = FixedPoint32::new(2.25, 16).unwrap();
         
         // Test conversion back to f64
         assert!((a.to_f64() - 3.5).abs() < 1e-4);
         assert!((b.to_f64() - 2.25).abs() < 1e-4);
         
         // Test addition
-        let sum = a.add(b);
+        let sum = a.add(b).unwrap();
         assert!((sum.to_f64() - 5.75).abs() < 1e-4);
         
         // Test subtraction
-        let diff = a.sub(b);
+        let diff = a.sub(b).unwrap();
         assert!((diff.to_f64() - 1.25).abs() < 1e-4);
         
         // Test multiplication
-        let prod = a.mul(b);
+        let prod = a.mul(b).unwrap();
         assert!((prod.to_f64() - 7.875).abs() < 1e-3); // Allow slightly more error for multiplication
+    }
+
+    /// Regression: values out of range used to be replaced by the nearest limit.
+    #[test]
+    fn fixed_point_refuses_what_it_cannot_hold() {
+        // 16 fractional bits leave 15 for the integer part
+        assert!(FixedPoint32::new(32767.9, 16).is_some());
+        for (value, scale) in [(32768.0, 16), (-32769.0, 16), (f64::NAN, 16), (f64::INFINITY, 0), (0.0, 31)] {
+            assert_eq!(FixedPoint32::new(value, scale), None, "{value} {scale}");
+        }
+        let large = FixedPoint32::new(30000.0, 16).unwrap();
+        let negative = FixedPoint32::new(-30000.0, 16).unwrap();
+        assert_eq!(large.add(large), None);
+        assert_eq!(negative.sub(large), None);
+        assert_eq!(large.mul(large), None);
+        assert_eq!(large.add(FixedPoint32::new(1.0, 8).unwrap()), None);
     }
 
     #[test]
     fn test_local_position() {
-        let pos = LocalPosition::new(123.456, -78.9, 45.67);
+        let pos = LocalPosition::new(123.456, -78.9, 45.67).unwrap();
         
         // Test conversion to meters
         let (east, north, down) = pos.to_meters();
@@ -2188,13 +1165,13 @@ mod tests {
         assert!((vec.x - 123.456).abs() < 1e-3);
         assert!((vec.y - (-78.9)).abs() < 1e-3);
         assert!((vec.z - 45.67).abs() < 1e-3);
+        
+        assert!(LocalPosition::new(3e6, 0.0, 0.0).is_none());
+        assert!(LocalPosition::new(0.0, 0.0, f64::NAN).is_none());
     }
 
     #[test]
     fn test_compact_anchor_message() {
-        // Reset base timestamp for this test
-        CompactAnchorMessage::set_base_timestamp(0);
-        
         let test_timestamp = 1723111199986u64;
         let msg = CompactAnchorMessage::new(
             42,
@@ -2203,7 +1180,7 @@ mod tests {
             45.476789,
             12.345,
             200
-        );
+        ).unwrap();
         
         // Test that data is preserved with expected precision
         // Copy values to avoid unaligned access to packed struct
@@ -2218,42 +1195,31 @@ mod tests {
         assert!((pos.lon - 45.476789).abs() < 1e-6);
         assert!((pos.depth - 12.345).abs() < 1e-3); // mm precision
         
-        // Test relative timestamp functionality
-        let msg2 = CompactAnchorMessage::new(
-            43,
-            test_timestamp + 14, // 14ms later
-            32.0,
-            45.0,
-            10.0,
-            255
-        );
-        
-        let timestamp2 = msg2.get_timestamp();
-        assert_eq!(timestamp2, test_timestamp + 14);
-        
-        // Test that relative timestamps work correctly
-        let relative_ts = msg2.timestamp_ms;
-        assert_eq!(relative_ts, 14); // Should be 14ms relative to base
+        // Regression: 65.535 m used to be the largest depth, and an anchor
+        // at 200 m was stored at that depth
+        let deep = CompactAnchorMessage::new(43, 0, -32.0, -45.0, 200.0, 255).unwrap();
+        assert_eq!(deep.get_position(), Position { lat: -32.0, lon: -45.0, depth: 200.0 });
+        for (lat, lon, depth) in
+            [(91.0, 0.0, 0.0), (0.0, -180.1, 0.0), (0.0, 0.0, -0.1), (0.0, 0.0, 11_001.0), (0.0, 0.0, f64::NAN)]
+        {
+            assert!(CompactAnchorMessage::new(1, 0, lat, lon, depth, 255).is_none(), "{lat} {lon} {depth}");
+        }
     }
 
     #[test]
     fn test_anchor_buffer() {
-        // Reset base timestamp for this test
-        CompactAnchorMessage::set_base_timestamp(0);
-        
         let mut buffer: AnchorBuffer<4> = AnchorBuffer::new();
         
         // Test empty buffer
         assert!(buffer.is_empty());
         assert_eq!(buffer.len(), 0);
         
-        // Add messages with timestamps that work with the base timestamp system
-        let base_time = 2000000000u64; // Use a different base time to avoid conflicts
-        CompactAnchorMessage::set_base_timestamp(base_time);
+        // Add messages with timestamps that are close to each other
+        let base_time = 2000000000u64;
         
-        let msg1 = CompactAnchorMessage::new(1, base_time + 1000, 32.0, 45.0, 10.0, 255);
-        let msg2 = CompactAnchorMessage::new(2, base_time + 2000, 32.1, 45.1, 11.0, 254);
-        let msg3 = CompactAnchorMessage::new(3, base_time + 3000, 32.2, 45.2, 12.0, 253);
+        let msg1 = CompactAnchorMessage::new(1, base_time + 1000, 32.0, 45.0, 10.0, 255).unwrap();
+        let msg2 = CompactAnchorMessage::new(2, base_time + 2000, 32.1, 45.1, 11.0, 254).unwrap();
+        let msg3 = CompactAnchorMessage::new(3, base_time + 3000, 32.2, 45.2, 12.0, 253).unwrap();
         
         buffer.push(msg1);
         buffer.push(msg2);
@@ -2286,8 +1252,8 @@ mod tests {
         assert_eq!(count_strict, 1);
         
         // Test circular buffer overflow
-        let msg4 = CompactAnchorMessage::new(4, base_time + 4000, 32.3, 45.3, 13.0, 252);
-        let msg5 = CompactAnchorMessage::new(5, base_time + 5000, 32.4, 45.4, 14.0, 251);
+        let msg4 = CompactAnchorMessage::new(4, base_time + 4000, 32.3, 45.3, 13.0, 252).unwrap();
+        let msg5 = CompactAnchorMessage::new(5, base_time + 5000, 32.4, 45.4, 14.0, 251).unwrap();
         buffer.push(msg4);
         buffer.push(msg5);
         
@@ -2301,11 +1267,15 @@ mod tests {
 
     #[test]
     fn test_embedded_anchor_config() {
-        let config = EmbeddedAnchorConfig::new(123, 32.123, 45.456, 15.5, 1000.0);
+        let config = EmbeddedAnchorConfig::new(123, 32.123, 45.456, 15.5, 1000.0).unwrap();
         
         assert_eq!(config.id, 123);
         assert!(config.enabled);
         assert!((config.get_max_range_m() - 1000.0).abs() < 1e-3);
+        
+        assert!(EmbeddedAnchorConfig::new(1, 32.0, 45.0, 0.0, -1.0).is_none());
+        assert!(EmbeddedAnchorConfig::new(1, 32.0, 45.0, 0.0, 5e6).is_none());
+        assert!(EmbeddedAnchorConfig::new(1, 99.0, 45.0, 0.0, 100.0).is_none());
         
         let pos = config.position.get_position();
         assert!((pos.lat - 32.123).abs() < 1e-6);
@@ -2341,7 +1311,7 @@ mod tests {
         println!("Legacy Position size: {} bytes", legacy_position_size);
         
         // CompactAnchorMessage should be significantly smaller than Anchor + Position
-        // CompactAnchorMessage: 2+4+4+4+2+1 = 17 bytes (plus padding)
+        // CompactAnchorMessage: 2+8+4+4+4+1 = 23 bytes
         // Anchor contains String + u64 + Position (3*f64) = String(24) + 8 + 24 = 56+ bytes
         assert!(compact_size < 32); // Should be much smaller than legacy structures
         

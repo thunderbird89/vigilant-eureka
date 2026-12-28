@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 use shared_positioning::GeodeticPosition;
+use crate::config::validate_transmission_interval;
 use crate::{EmulatorManager, EmulatorError, MovementPattern, ScenarioType, ExportFormat};
 use tokio::time::sleep;
 use tracing::{info, warn, error, debug};
@@ -47,6 +48,7 @@ pub enum BatchOperation {
     CreateBeacon {
         id: Option<Uuid>,
         position: [f64; 3], // [lat, lon, depth]
+        /// Not used with `config_file`, which has its own interval
         #[serde(default = "default_interval")]
         interval: u32,
         #[serde(default)]
@@ -273,21 +275,20 @@ impl<'a> BatchExecutor<'a> {
     }
 
     async fn execute_operation(&mut self, operation: BatchOperation) -> Result<String, EmulatorError> {
+        self.validate_operation(&operation)?;
         match operation {
-            BatchOperation::CreateBeacon { id, position, interval: _, movement, start, config_file } => {
+            BatchOperation::CreateBeacon { id, position, interval, movement, start, config_file } => {
                 let pos = GeodeticPosition {
                     latitude: position[0],
                     longitude: position[1],
                     depth: position[2],
                 };
 
-                let config = if let Some(config_path) = config_file {
-                    Some(self.emulator.load_beacon_config(&config_path).await?)
-                } else {
-                    None
-                };
+                let interval = if config_file.is_some() { None } else { Some(interval) };
+                let config = self.emulator
+                    .build_beacon_config(id, config_file.as_deref(), interval, None).await?;
 
-                let beacon_id = self.emulator.create_beacon(id, pos, config).await?;
+                let beacon_id = self.emulator.create_beacon(id, pos, Some(config)).await?;
                 self.emulator.update_beacon_movement_pattern(beacon_id, movement).await?;
 
                 if start {
@@ -298,14 +299,16 @@ impl<'a> BatchExecutor<'a> {
                 }
             }
 
-            BatchOperation::CreateScenario { scenario_type, count, spacing, center, start_all, interval: _ } => {
+            BatchOperation::CreateScenario { scenario_type, count, spacing, center, start_all, interval } => {
                 let center_pos = GeodeticPosition {
                     latitude: center[0],
                     longitude: center[1],
                     depth: center[2],
                 };
 
-                let beacon_ids = self.emulator.create_scenario(scenario_type.clone(), count, spacing, center_pos).await?;
+                let beacon_ids = self.emulator.create_scenario_with_interval(
+                    scenario_type.clone(), count, spacing, center_pos, interval,
+                ).await?;
 
                 if start_all {
                     let mut started_count = 0;
@@ -422,7 +425,7 @@ impl<'a> BatchExecutor<'a> {
 
     fn validate_operation(&self, operation: &BatchOperation) -> Result<Option<String>, EmulatorError> {
         match operation {
-            BatchOperation::CreateBeacon { position, interval, .. } => {
+            BatchOperation::CreateBeacon { position, interval, config_file, .. } => {
                 // Validate position
                 if position[0] < -90.0 || position[0] > 90.0 {
                     return Err(EmulatorError::ConfigError("Invalid latitude".to_string()));
@@ -434,15 +437,15 @@ impl<'a> BatchExecutor<'a> {
                     return Err(EmulatorError::ConfigError("Invalid depth".to_string()));
                 }
 
-                // Validate interval
-                if *interval < 100 || *interval > 300_000 {
-                    return Err(EmulatorError::ConfigError("Invalid transmission interval".to_string()));
+                // The file has its own interval
+                if config_file.is_none() {
+                    validate_transmission_interval(*interval)?;
                 }
 
                 Ok(None)
             }
 
-            BatchOperation::CreateScenario { count, spacing, center, .. } => {
+            BatchOperation::CreateScenario { count, spacing, center, interval, .. } => {
                 // Validate center position
                 if center[0] < -90.0 || center[0] > 90.0 {
                     return Err(EmulatorError::ConfigError("Invalid center latitude".to_string()));
@@ -461,7 +464,13 @@ impl<'a> BatchExecutor<'a> {
                 if *spacing <= 0.0 || *spacing > 10000.0 {
                     return Err(EmulatorError::ConfigError("Invalid spacing".to_string()));
                 }
+                validate_transmission_interval(*interval)?;
 
+                Ok(None)
+            }
+
+            BatchOperation::UpdateBeacon { interval: Some(interval), .. } => {
+                validate_transmission_interval(*interval)?;
                 Ok(None)
             }
 

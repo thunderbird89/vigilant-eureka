@@ -129,12 +129,12 @@ EXAMPLES:
         config: Option<PathBuf>,
         
         /// Transmission interval in milliseconds (100 to 300000)
-        #[arg(long, default_value = "5000", help = "Message transmission interval", value_parser = validate_interval)]
-        interval: u32,
+        #[arg(long, help = "Message transmission interval in milliseconds (default: from --config, else 5000)", value_parser = validate_interval)]
+        interval: Option<u32>,
         
-        /// Message version (V1, V2, V3)
-        #[arg(long, default_value = "v3", help = "Message protocol version")]
-        version: MessageVersion,
+        /// Message version (V1, V2, V3, V4)
+        #[arg(long, help = "Message protocol version (default: from --config, else v4)")]
+        version: Option<MessageVersion>,
         
         /// Movement pattern specification
         #[arg(long, default_value = "stationary", help = "Movement pattern (see examples above)", value_parser = validate_movement_pattern)]
@@ -309,7 +309,7 @@ SCENARIO TYPES:
 
 EXAMPLES:
     # Create triangular scenario with 100m spacing
-    beacon-emulator scenario triangle --spacing 100
+    beacon-emulator scenario triangle --count 3 --spacing 100
 
     # Create line of 5 beacons with custom center
     beacon-emulator scenario line --count 5 --spacing 50 \
@@ -478,21 +478,26 @@ EXAMPLES:
     # Run daemon with custom update interval
     beacon-emulator daemon --status-interval 10
 
-    # Run daemon and start all intended-running beacons
+    # Run daemon and start all beacons
     beacon-emulator daemon --auto-start
 "#)]
     Daemon {
         /// Status update interval in seconds
-        #[arg(long, default_value = "30", help = "Status update interval in seconds")]
+        #[arg(long, default_value = "30", help = "Status update interval in seconds",
+              value_parser = clap::value_parser!(u64).range(1..))]
         status_interval: u64,
         
-        /// Automatically start all beacons marked as intended-running
-        #[arg(long, help = "Auto-start all beacons marked as intended-running")]
+        /// Start all beacons, also those that were stopped when the state was saved
+        #[arg(long, help = "Start all beacons, also those that were stopped when the state was saved")]
         auto_start: bool,
         
         /// Run in background (suppress status output)
         #[arg(long, help = "Run in background mode with minimal output")]
         background: bool,
+        
+        /// Sound speed in meters per second (1400 to 1600)
+        #[arg(long, default_value = "1500", help = "Sound speed used to model signal travel time to receivers that give their position", value_parser = parse_sound_speed)]
+        sound_speed: f64,
     },
     
     /// Generate a configuration template file
@@ -664,8 +669,8 @@ EXAMPLES:
         dry_run: bool,
         
         /// Timeout for batch execution in seconds
-        #[arg(long, default_value = "600", help = "Maximum execution time in seconds")]
-        timeout: u64,
+        #[arg(long, help = "Maximum execution time in seconds (default: from the batch file, else 600)")]
+        timeout: Option<u64>,
         
         /// Continue on errors instead of stopping
         #[arg(long, help = "Continue executing operations even if some fail")]
@@ -891,11 +896,18 @@ pub enum MessageVersion {
     V2,
     #[value(name = "v3")]
     V3,
+    #[value(name = "v4")]
+    V4,
 }
 
-impl Default for MessageVersion {
-    fn default() -> Self {
-        Self::V3
+impl From<MessageVersion> for shared_positioning::BeaconMessageVersion {
+    fn from(version: MessageVersion) -> Self {
+        match version {
+            MessageVersion::V1 => Self::V1,
+            MessageVersion::V2 => Self::V2,
+            MessageVersion::V3 => Self::V3,
+            MessageVersion::V4 => Self::V4,
+        }
     }
 }
 
@@ -981,10 +993,13 @@ fn validate_depth(s: &str) -> Result<f64, String> {
 
 fn validate_interval(s: &str) -> Result<u32, String> {
     let interval: u32 = s.parse().map_err(|_| "Invalid interval format")?;
-    if interval < 100 || interval > 300_000 {
-        return Err("Interval must be between 100 and 300000 milliseconds".to_string());
-    }
+    crate::config::validate_transmission_interval(interval).map_err(|e| e.to_string())?;
     Ok(interval)
+}
+
+fn parse_sound_speed(s: &str) -> Result<f64, String> {
+    let speed: f64 = s.parse().map_err(|_| "Invalid sound speed format")?;
+    crate::ipc_server::validate_sound_speed(speed).map_err(|e| e.to_string())
 }
 
 fn validate_movement_pattern(s: &str) -> Result<MovementPattern, String> {

@@ -251,33 +251,29 @@ impl MemoryTracker {
 
     /// Estimate memory usage for a beacon
     pub async fn track_beacon_memory(&self, beacon_id: Uuid, estimated_bytes: u64) {
-        let mut estimates = self.beacon_memory_estimates.write().await;
-        estimates.insert(beacon_id, estimated_bytes);
+        self.beacon_memory_estimates.write().await.insert(beacon_id, estimated_bytes);
         self.update_total_usage().await;
     }
 
     /// Remove beacon from memory tracking
     pub async fn untrack_beacon_memory(&self, beacon_id: Uuid) {
-        let mut estimates = self.beacon_memory_estimates.write().await;
-        estimates.remove(&beacon_id);
+        self.beacon_memory_estimates.write().await.remove(&beacon_id);
         self.update_total_usage().await;
     }
 
     /// Estimate memory usage for a channel
     pub async fn track_channel_memory(&self, channel_name: String, estimated_bytes: u64) {
-        let mut estimates = self.channel_memory_estimates.write().await;
-        estimates.insert(channel_name, estimated_bytes);
+        self.channel_memory_estimates.write().await.insert(channel_name, estimated_bytes);
         self.update_total_usage().await;
     }
 
     /// Remove channel from memory tracking
     pub async fn untrack_channel_memory(&self, channel_name: &str) {
-        let mut estimates = self.channel_memory_estimates.write().await;
-        estimates.remove(channel_name);
+        self.channel_memory_estimates.write().await.remove(channel_name);
         self.update_total_usage().await;
     }
 
-    /// Update total memory usage calculation
+    /// Update total memory usage calculation. Takes both locks, so the caller must hold neither.
     async fn update_total_usage(&self) {
         let beacon_estimates = self.beacon_memory_estimates.read().await;
         let channel_estimates = self.channel_memory_estimates.read().await;
@@ -288,11 +284,7 @@ impl MemoryTracker {
         
         self.current_usage.store(total, Ordering::Relaxed);
         
-        // Update peak usage
-        let current_peak = self.peak_usage.load(Ordering::Relaxed);
-        if total > current_peak {
-            self.peak_usage.store(total, Ordering::Relaxed);
-        }
+        self.peak_usage.fetch_max(total, Ordering::Relaxed);
     }
 
     /// Get current memory usage estimate
@@ -721,6 +713,21 @@ mod tests {
         monitor.update_beacon_count(25).await;
         let metrics = monitor.get_metrics().await;
         assert_eq!(metrics.active_beacon_count, 25);
+    }
+
+    // Regression: tracking held a write lock while the total took a read lock.
+    #[tokio::test]
+    async fn memory_tracking_does_not_deadlock() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let tracker = MemoryTracker::new();
+            let beacon_id = Uuid::new_v4();
+            tracker.track_beacon_memory(beacon_id, 1000).await;
+            tracker.track_channel_memory("a".to_string(), 500).await;
+            tracker.untrack_beacon_memory(beacon_id).await;
+            tracker.untrack_channel_memory("a").await;
+            assert_eq!(tracker.get_current_usage().await, 0);
+            assert_eq!(tracker.get_peak_usage().await, 1500);
+        }).await.expect("memory tracking deadlocked");
     }
 
     #[tokio::test]

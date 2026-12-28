@@ -367,6 +367,29 @@ pub enum PositioningError {
         system_state: String,
         recovery_possible: bool,
     },
+    
+    /// The measured ranges contradict each other by more than their uncertainty
+    InconsistentMeasurements {
+        /// Weighted sum of squared residuals
+        chi_squared: f64,
+        /// Largest value that is still accepted
+        limit: f64,
+        /// Anchors that may be faulty; empty if the fault cannot be isolated
+        suspect_anchors: Vec<String>,
+    },
+    
+    /// Two or more distinct positions fit the measurements equally well
+    AmbiguousPosition {
+        horizontal_separation_m: f64,
+        details: String,
+    },
+    
+    /// A position was computed, but is too uncertain to be reported
+    AccuracyInsufficient {
+        horizontal_accuracy_m: f64,
+        limit_m: f64,
+        condition_number: f64,
+    },
 }
 
 /// Types of geometry issues
@@ -561,6 +584,22 @@ impl fmt::Display for PositioningError {
             PositioningError::CriticalFailure { failure_type, system_state, recovery_possible } => {
                 write!(f, "CRITICAL FAILURE: {:?}, state: {}, recovery possible: {}", 
                        failure_type, system_state, recovery_possible)
+            }
+            PositioningError::InconsistentMeasurements { chi_squared, limit, suspect_anchors } => {
+                write!(f, "Anchor ranges are inconsistent (chi-squared {:.1}, limit {:.1}), ", chi_squared, limit)?;
+                if suspect_anchors.is_empty() {
+                    write!(f, "faulty anchor could not be identified")
+                } else {
+                    write!(f, "suspect anchors: {}", suspect_anchors.join(", "))
+                }
+            }
+            PositioningError::AmbiguousPosition { horizontal_separation_m, details } => {
+                write!(f, "Ambiguous position: solutions {:.1} m apart horizontally fit the ranges. {}",
+                       horizontal_separation_m, details)
+            }
+            PositioningError::AccuracyInsufficient { horizontal_accuracy_m, limit_m, condition_number } => {
+                write!(f, "Position too uncertain to report: {:.1} m horizontally (95%), limit {:.1} m, condition number {:.1}",
+                       horizontal_accuracy_m, limit_m, condition_number)
             }
         }
     }
@@ -924,6 +963,9 @@ impl ErrorRecoveryManager {
             PositioningError::EnvironmentalError { .. } => "EnvironmentalError".to_string(),
             PositioningError::ResourceError { .. } => "ResourceError".to_string(),
             PositioningError::CriticalFailure { .. } => "CriticalFailure".to_string(),
+            PositioningError::InconsistentMeasurements { .. } => "InconsistentMeasurements".to_string(),
+            PositioningError::AmbiguousPosition { .. } => "AmbiguousPosition".to_string(),
+            PositioningError::AccuracyInsufficient { .. } => "AccuracyInsufficient".to_string(),
         }
     }
     
@@ -1006,6 +1048,9 @@ impl ErrorRecoveryManager {
             PositioningError::EnvironmentalError { severity, .. } => severity.clone(),
             PositioningError::ResourceError { .. } => ErrorSeverity::Error,
             PositioningError::CriticalFailure { .. } => ErrorSeverity::Fatal,
+            PositioningError::InconsistentMeasurements { .. }
+            | PositioningError::AmbiguousPosition { .. }
+            | PositioningError::AccuracyInsufficient { .. } => ErrorSeverity::Error,
         }
     }
     
@@ -2467,6 +2512,9 @@ impl ErrorLogger {
             PositioningError::EnvironmentalError { severity, .. } => severity.clone(),
             PositioningError::ResourceError { .. } => ErrorSeverity::Error,
             PositioningError::CriticalFailure { .. } => ErrorSeverity::Fatal,
+            PositioningError::InconsistentMeasurements { .. }
+            | PositioningError::AmbiguousPosition { .. }
+            | PositioningError::AccuracyInsufficient { .. } => ErrorSeverity::Error,
         }
     }
     

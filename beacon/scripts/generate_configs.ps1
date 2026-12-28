@@ -96,7 +96,7 @@ if (-not $Template) {
     
     $DefaultTemplate = @{
         transmission_interval_ms = 5000
-        message_version = "V3"
+        message_version = "V4"
         gps_config = @{
             acquisition_timeout_s = 60
             update_interval_s = 30

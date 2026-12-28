@@ -435,12 +435,12 @@ pub mod mock_utils {
         assert!(message.timestamp <= SystemTime::now());
     }
     
-    pub fn assert_position_approximately_equal(pos1: GeodeticPosition, pos2: GeodeticPosition, tolerance: f64) {
-        assert!((pos1.latitude - pos2.latitude).abs() < tolerance, 
+    pub fn assert_position_approximately_equal(pos1: GeodeticPosition, pos2: GeodeticPosition, tolerance_deg: f64, tolerance_m: f64) {
+        assert!((pos1.latitude - pos2.latitude).abs() < tolerance_deg, 
                 "Latitude difference too large: {} vs {}", pos1.latitude, pos2.latitude);
-        assert!((pos1.longitude - pos2.longitude).abs() < tolerance,
+        assert!((pos1.longitude - pos2.longitude).abs() < tolerance_deg,
                 "Longitude difference too large: {} vs {}", pos1.longitude, pos2.longitude);
-        assert!((pos1.depth - pos2.depth).abs() < tolerance,
+        assert!((pos1.depth - pos2.depth).abs() < tolerance_m,
                 "Depth difference too large: {} vs {}", pos1.depth, pos2.depth);
     }
 }
@@ -615,6 +615,6 @@ mod mock_framework_tests {
         let pos1 = GeodeticPosition { latitude: 32.0, longitude: 45.0, depth: 10.0 };
         let pos2 = GeodeticPosition { latitude: 32.001, longitude: 45.001, depth: 10.1 };
         
-        mock_utils::assert_position_approximately_equal(pos1, pos2, 0.01);
+        mock_utils::assert_position_approximately_equal(pos1, pos2, 0.01, 0.2);
     }
 }

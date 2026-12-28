@@ -24,7 +24,7 @@ Controls how the beacon transmits position data:
 ```toml
 [transmission]
 interval_ms = 3000                    # Transmission interval (1000-60000ms)
-message_version = "V2"                # Protocol version: "V1", "V2", "V3"
+message_version = "V4"                # Protocol version: "V1", "V2", "V3", "V4"
 power_level = 200                     # Transmission power (1-255)
 max_retries = 3                       # Maximum retry attempts (0-10)
 retry_delay_ms = 1000                 # Delay between retries (100-10000ms)
@@ -37,6 +37,11 @@ sequence_rollover = 65535             # Sequence number rollover point
 - `power_level`: 1-255 (higher = more power)
 - `max_retries`: 0-10 attempts
 - `retry_delay_ms`: 100-10000ms
+
+**Message version:** Keep `"V4"`, which states the transmission time in microseconds. `"V1"` and `"V3"`
+state it in milliseconds, worth 1.5 m of range. `"V2"` states it in whole seconds, worth 1500 m: receivers
+cannot compute a position from it and refuse it. See
+[message formats](../integration/receiver-integration.md#message-format-compatibility).
 
 ### GPS Configuration
 
@@ -145,6 +150,9 @@ shutdown_grace_period_s = 60          # Shutdown grace period (5-300s)
 Controls hardware-specific settings:
 
 ```toml
+[hardware]
+transducer_depth_m = 1.5              # Depth of the acoustic transducer below the surface (0-100m, default 0)
+
 [hardware.gpio_pins]
 status_led_pin = 2                    # Status LED GPIO pin
 emergency_button_pin = null           # Emergency button pin (optional)
@@ -171,6 +179,11 @@ enabled = false                       # Enable hardware watchdog
 timeout_s = 5                         # Watchdog timeout (1-30s)
 auto_reset_enabled = true             # Enable automatic reset
 ```
+
+**Always set `transducer_depth_m`.** The beacon broadcasts it as its depth, positive down. The default of
+0 means a transducer at the surface, and nothing warns if it was never set. A wrong value makes the
+positions of all receivers wrong. GPS altitude is not used: it is relative to the ellipsoid, not to the
+water, and can be tens of metres off.
 
 ### Metadata
 
@@ -229,7 +242,7 @@ beacon_id = "6ca184e2-8169-40d8-91f2-bd0ae91fb495"
 
 [transmission]
 interval_ms = 3000
-message_version = "V2"
+message_version = "V4"
 power_level = 200
 max_retries = 3
 retry_delay_ms = 1000
@@ -302,6 +315,9 @@ battery_shutdown_enabled = true
 temperature_shutdown_enabled = true
 hardware_fault_shutdown_enabled = true
 shutdown_grace_period_s = 60
+
+[hardware]
+transducer_depth_m = 1.5
 
 [hardware.gpio_pins]
 status_led_pin = 2

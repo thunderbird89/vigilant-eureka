@@ -207,14 +207,16 @@ fn generate_triangle_positions(
     let mut positions = Vec::new();
     
     // Calculate positions for equilateral triangle
-    // Vertices are at 120-degree intervals around the center
+    // Vertices are at 120-degree intervals around the center. The spacing is the
+    // distance between beacons, which is sqrt(3) times the distance to the center.
+    let radius = spacing / 3f64.sqrt();
     for i in 0..3 {
         let angle_deg = (i as f64) * 120.0;
         let angle_rad = angle_deg.to_radians();
         
         // Calculate offset from center
-        let lat_offset = spacing * angle_rad.cos() / METERS_PER_DEGREE_LAT;
-        let lon_offset = spacing * angle_rad.sin() / 
+        let lat_offset = radius * angle_rad.cos() / METERS_PER_DEGREE_LAT;
+        let lon_offset = radius * angle_rad.sin() / 
             meters_per_degree_lon_at_latitude(center.latitude);
         
         positions.push(GeodeticPosition {
@@ -418,13 +420,11 @@ mod tests {
             assert_eq!(pos.depth, 10.0);
         }
         
-        // Positions should be roughly equidistant from center
-        let center = test_center();
-        for pos in &positions {
-            let lat_diff = pos.latitude - center.latitude;
-            let lon_diff = pos.longitude - center.longitude;
-            let distance_approx = (lat_diff * lat_diff + lon_diff * lon_diff).sqrt();
-            assert!(distance_approx > 0.0);
+        // Equilateral, with the spacing as the distance between beacons. The meters per
+        // degree used here are approximate, hence 0.5 m of tolerance on 100 m.
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            let side = shared_positioning::geodesy::slant_range_m(&positions[a], &positions[b]);
+            assert!((side - 100.0).abs() < 0.5, "side of {side} m");
         }
     }
     

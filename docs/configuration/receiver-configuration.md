@@ -1,13 +1,67 @@
-# Receiver Configuration Structure
+# Receiver Configuration
 
-This document describes the configuration structure for the receiver system. The receiver uses both system-wide positioning configurations and embedded-optimized anchor configurations for real-time underwater positioning.
+The receiver takes its settings from the command line. The structures for embedded targets are
+described [further below](#system-configuration).
 
-## Configuration Types
+## Commands
 
-The receiver system uses two main configuration types:
+```bash
+# One position from a file with anchor data, see "JSON anchor files"
+cargo run -p receiver -- json receiver/anchors.json 1723111199990 --depth 60.2 --sound-speed 1500
 
-1. **System Configuration**: Global positioning system parameters
-2. **Anchor Configuration**: Individual anchor definitions and settings
+# Positions from the beacon emulator, see docs/virtual-receiver-integration.md
+cargo run -p receiver -- virtual --sim-position 32.124,45.478,60 --depth 60.2 --sound-speed 1500
+
+# Check the solver against simulated errors
+cargo run --release -p receiver -- accuracy-validation
+```
+
+Further commands are the demos `embedded-demo`, `performance-demo`, `message-parsing-demo`,
+`transceiver-demo`, `error-handling-demo` and `virtual-receiver-demo`.
+
+If there is no reliable position, `json` and `virtual` print the reason and exit with code 1. Wrong
+command lines exit with code 2.
+
+## Measurement options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--depth <M>` | none | Depth from the pressure sensor of the receiver |
+| `--depth-sigma <M>` | 0.5 | Standard deviation of `--depth` |
+| `--sound-speed <M/S>` | 1500 | Sound speed measured on site, 1400 to 1600 |
+| `--sound-speed-sigma <M/S>` | 2 with `--sound-speed`, else 20 | Standard deviation of the sound speed |
+| `--anchor-sigma <M>` | 1 | Standard deviation of the anchor positions |
+| `--clock-sigma-ms <MS>` | 1 | Standard deviation of the offset between receiver and beacon clocks |
+
+The stated accuracy is only as good as these values. Do not state smaller errors than you have.
+
+## What the accuracy depends on
+
+- **The receiver clock must be synchronised with the beacons.** The range is the travel time times
+  the sound speed, so 1 ms of clock error is 1.5 m of range error. All beacons must share
+  one time base, such as GPS time. The receiver has no GPS under water and its clock drifts. Synchronise it before each dive and
+  set `--clock-sigma-ms` to the drift to be expected by the end of it.
+- **Use a pressure sensor (`--depth`) and a measured sound speed (`--sound-speed`).** With surface
+  buoys the depth is very sensitive to the sound speed: a wrong sound speed looks exactly like
+  another depth. About 570 m from the buoys and 60 m deep, 10 m/s of error (0.7 %) shift the depth by
+  more than 30 m. The horizontal position is hardly affected. Without a sensor the receiver reports
+  `Depth: not determined` with the possible range, unless a submerged beacon settles it.
+- **Three anchors cannot be cross-checked.** They are enough for a position, but a wrong signal
+  then goes unnoticed: the stated accuracy stays small although the position is wrong. The warning
+  `No redundant measurement` says so. **A depth sensor does not change this, but the warning is then
+  missing:** in a test, a signal delayed by 30 ms moved the position by 28 m at a stated accuracy of
+  3.3 m. Use at least four anchors to detect a fault, and five to have the faulty one excluded.
+- **The anchors must surround the receiver.** Anchors on a line are refused, because both sides of
+  the line fit equally well.
+- **The beacons must transmit V4** (or V1 or V3, which add up to 1 ms). V2 states the time in whole
+  seconds, worth 1500 m, and is refused. See
+  [message formats](../integration/receiver-integration.md#message-format-compatibility).
+- **The depth of each beacon must be right**, see `transducer_depth_m` in
+  [Beacon Configuration](beacon-configuration.md#hardware-configuration).
+
+## Embedded structures
+
+The structures below are demonstrated by `embedded-demo`. The solver does not read them.
 
 ## System Configuration
 
@@ -101,9 +155,11 @@ pub struct EmbeddedAnchorConfig {
 - **Parameter**: `position`
 - **Type**: `CompactAnchorMessage`
 - **Fields**:
-  - `latitude`: f64 (decimal degrees, WGS84)
-  - `longitude`: f64 (decimal degrees, WGS84)
-  - `depth`: f64 (meters, positive downward)
+  - `anchor_id`: u16
+  - `timestamp_ms`: u64 (transmission time, Unix milliseconds)
+  - `lat_micro_deg`, `lon_micro_deg`: i32 (degrees * 1e6, WGS84)
+  - `depth_mm`: i32 (millimeters, positive downward)
+  - `quality`: u8
 - **Validation**:
   - Latitude: -90.0 to 90.0 degrees
   - Longitude: -180.0 to 180.0 degrees
@@ -133,7 +189,7 @@ For typical underwater positioning applications:
 EmbeddedSystemConfig {
     sound_speed_mm_per_ms: 1500,        // Standard seawater
     max_anchor_age_ms: 5000,            // 5 second freshness
-    min_anchors: 3,                     // Basic triangulation
+    min_anchors: 3,                     // No cross-check possible
     position_timeout_ms: 200,           // Real-time response
     accuracy_threshold_mm: 2000,        // 2 meter accuracy
 }
@@ -141,7 +197,7 @@ EmbeddedSystemConfig {
 // Example anchor configuration
 EmbeddedAnchorConfig {
     id: 1,
-    position: CompactAnchorMessage::new(1, 0, 32.123, 45.476, 10.0, 255),
+    position: CompactAnchorMessage::new(1, 0, 32.123, 45.476, 10.0, 255)?, // None if invalid
     max_range_mm: 5000000,              // 5km range
     enabled: true,
 }
@@ -164,7 +220,7 @@ EmbeddedSystemConfig {
 // Anchor configuration with extended range
 EmbeddedAnchorConfig {
     id: 1,
-    position: CompactAnchorMessage::new(1, 0, 32.123, 45.476, 10.0, 255),
+    position: CompactAnchorMessage::new(1, 0, 32.123, 45.476, 10.0, 255)?, // None if invalid
     max_range_mm: 20000000,             // 20km range
     enabled: true,
 }
@@ -187,47 +243,41 @@ EmbeddedSystemConfig {
 // Anchor configuration with limited range
 EmbeddedAnchorConfig {
     id: 1,
-    position: CompactAnchorMessage::new(1, 0, 32.123, 45.476, 10.0, 255),
+    position: CompactAnchorMessage::new(1, 0, 32.123, 45.476, 10.0, 255)?, // None if invalid
     max_range_mm: 5000000,              // 5km range
     enabled: true,
 }
 ```
 
-## Legacy JSON Configuration Support
+## JSON anchor files
 
-The receiver maintains compatibility with JSON anchor configuration files:
-
-### JSON Anchor Format
+The `json` command computes one position from a file with the signals received and the time at which
+they arrived, which is its second argument in Unix milliseconds. `receiver/anchors.json` is an
+example with a known solution.
 
 ```json
 {
   "anchors": [
     {
       "id": "001",
-      "timestamp": 1753474380000,
-      "position": {
-        "lat": 32.123,
-        "long": 45.476,
-        "depth": 10.0
-      }
+      "timestamp": 1723111199604,
+      "position": { "lat": 32.1205, "long": 45.4735, "depth": 0.0 }
     },
     {
-      "id": "002", 
-      "timestamp": 1753474380000,
-      "position": {
-        "lat": 32.124,
-        "long": 45.477,
-        "depth": 12.0
-      }
+      "id": "002",
+      "timestamp": 1723111199603,
+      "position": { "lat": 32.121, "long": 45.483, "depth": 5.0 }
     }
   ]
 }
 ```
 
+At least three anchors are needed. Whole milliseconds limit the range to steps of 1.5 m.
+
 ### JSON Field Descriptions
 
-- `id`: String identifier for the anchor
-- `timestamp`: Unix timestamp in milliseconds
+- `id`: String identifier for the anchor, unique within the file
+- `timestamp`: Time of transmission, Unix timestamp in milliseconds
 - `position.lat`: Latitude in decimal degrees
 - `position.long`: Longitude in decimal degrees (note: "long" not "lon")
 - `position.depth`: Depth in meters (positive downward)
@@ -289,9 +339,9 @@ let system_config = EmbeddedSystemConfig::new();
 
 // Anchor configurations
 let anchors = [
-    Some(EmbeddedAnchorConfig::new(1, 32.123, 45.476, 10.0, 5000.0)),
-    Some(EmbeddedAnchorConfig::new(2, 32.124, 45.477, 12.0, 5000.0)),
-    Some(EmbeddedAnchorConfig::new(3, 32.125, 45.478, 8.0, 5000.0)),
+    EmbeddedAnchorConfig::new(1, 32.123, 45.476, 10.0, 5000.0),
+    EmbeddedAnchorConfig::new(2, 32.124, 45.477, 12.0, 5000.0),
+    EmbeddedAnchorConfig::new(3, 32.125, 45.478, 8.0, 5000.0),
     None, None, None, None, None  // Unused slots
 ];
 ```
@@ -310,11 +360,11 @@ let system_config = EmbeddedSystemConfig {
 
 // Multiple anchors with overlapping coverage
 let anchors = [
-    Some(EmbeddedAnchorConfig::new(1, 32.120, 45.470, 10.0, 3000.0)),
-    Some(EmbeddedAnchorConfig::new(2, 32.125, 45.475, 12.0, 3000.0)),
-    Some(EmbeddedAnchorConfig::new(3, 32.130, 45.480, 8.0, 3000.0)),
-    Some(EmbeddedAnchorConfig::new(4, 32.122, 45.482, 15.0, 3000.0)),
-    Some(EmbeddedAnchorConfig::new(5, 32.128, 45.472, 9.0, 3000.0)),
+    EmbeddedAnchorConfig::new(1, 32.120, 45.470, 10.0, 3000.0),
+    EmbeddedAnchorConfig::new(2, 32.125, 45.475, 12.0, 3000.0),
+    EmbeddedAnchorConfig::new(3, 32.130, 45.480, 8.0, 3000.0),
+    EmbeddedAnchorConfig::new(4, 32.122, 45.482, 15.0, 3000.0),
+    EmbeddedAnchorConfig::new(5, 32.128, 45.472, 9.0, 3000.0),
     None, None, None  // Unused slots
 ];
 ```
@@ -338,7 +388,7 @@ let anchors = [
 
 - **Maximum anchor age**: Keep under 5 seconds for real-time applications
 - **Position timeout**: Balance accuracy vs. responsiveness
-- **Minimum anchors**: Use 3 for speed, 4+ for accuracy
+- **Minimum anchors**: 3 give a position, 4 or more allow faults to be detected
 
 ## Best Practices
 
@@ -355,24 +405,8 @@ let anchors = [
 
 ### Common Configuration Issues
 
-1. **No Position Fix**: Check minimum anchor count and timeout settings
-2. **Poor Accuracy**: Verify sound speed calibration and anchor positions
-3. **Timeout Errors**: Increase position timeout or reduce accuracy requirements
-4. **Stale Data**: Reduce maximum anchor age or improve data freshness
+1. **No Position Fix**: The error names the reason: too few anchors, anchors on a line, or ranges that contradict each other (check the clocks, the sound speed and the anchor positions)
+2. **Poor Accuracy**: Verify clock synchronisation, sound speed and anchor positions
+3. **No Depth**: Pass the reading of a pressure sensor with `--depth`
+4. **Stale Data**: Shorten the transmission interval of the beacons, or raise `--max-age`
 5. **Memory Issues**: Reduce anchor count or optimize data structures
-
-### Diagnostic Commands
-
-```bash
-# Validate current configuration
-receiver validate-config
-
-# Test anchor connectivity
-receiver test-anchors
-
-# Monitor positioning performance
-receiver monitor --duration 60
-
-# Check system resources
-receiver system-info
-```

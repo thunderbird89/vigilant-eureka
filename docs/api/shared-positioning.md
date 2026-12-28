@@ -7,6 +7,7 @@ The `shared-positioning` library provides common functionality used by both beac
 - [Message Parser](#message-parser)
 - [Transceiver Interface](#transceiver-interface)
 - [Coordinate System](#coordinate-system)
+- [Virtual Communication](#virtual-communication)
 - [Error Handling](#error-handling)
 - [GPS Manager](#gps-manager)
 - [Power Manager](#power-manager)
@@ -24,76 +25,95 @@ The message parser handles parsing and building of underwater positioning messag
 ### MessageParser
 
 ```rust
-pub struct MessageParser {
+impl MessageParser {
     pub fn new() -> Self
-    pub fn parse_message(&self, data: &[u8]) -> Result<AnchorMessage, MessageParseError>
-    pub fn validate_message(&self, data: &[u8]) -> ValidationResult
-    pub fn get_stats(&self) -> ValidationStats
+    pub fn parse_message(&mut self, raw_message: &RawMessage) -> Result<AnchorMessage, MessageParseError>
+    pub fn get_stats(&self) -> &MessageParserStats
 }
 ```
 
-**Usage Example:**
-```rust
-use shared_positioning::MessageParser;
-
-let parser = MessageParser::new();
-let message = parser.parse_message(&raw_data)?;
-println!("Received position: {}, {}", message.position.latitude, message.position.longitude);
-```
+The parser checks length, CRC, position and time. Messages older than 60 s or more than 1 s in the
+future are refused.
 
 ### MessageBuilder
 
 ```rust
-pub struct MessageBuilder {
+impl MessageBuilder {
     pub fn new() -> Self
-    pub fn build_v1_message(&self, beacon_id: Uuid, position: GeodeticPosition, 
-                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>
-    pub fn build_v2_message(&self, beacon_id: Uuid, position: GeodeticPosition, 
-                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>
-    pub fn build_v3_message(&self, beacon_id: Uuid, position: GeodeticPosition, 
-                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>
+
+    // Default format. transmit_time_us is Unix time in microseconds
+    pub fn build_v4_message(&self, beacon_uuid: Uuid, position: GeodeticPosition, signal_quality: u8,
+                            sequence: u16, transmit_time_us: u64) -> Result<Vec<u8>, MessageParseError>
+
+    // Older formats, stamped with the current time
+    pub fn build_v1_message(&self, beacon_id: u16, position: GeodeticPosition,
+                            signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>
+    pub fn build_v2_message(&self, beacon_id: u16, position: GeodeticPosition,
+                            signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>
+    pub fn build_v3_message(&self, beacon_uuid: Uuid, position: GeodeticPosition,
+                            signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>
+
+    // build_v1_message_at, build_v2_message_at and build_v3_message_at take transmit_time_us as well.
+    // build_v1_message_with_uuid and build_v2_message_with_uuid derive the 16-bit ID from a UUID.
 }
 ```
 
+Builders refuse invalid positions (`InvalidPosition`: negative depth, deeper than 11 000 m, or 65.535 m
+for V2, NaN) and the nil UUID or ID 0 (`InvalidAnchorId`). The layouts are in
+[message formats](../integration/receiver-integration.md#message-format-compatibility).
+
 **Usage Example:**
 ```rust
-use shared_positioning::{MessageBuilder, GeodeticPosition};
-use uuid::Uuid;
+use shared_positioning::{unix_time_us, GeodeticPosition, MessageBuilder, MessageParser, RawMessage};
 
-let builder = MessageBuilder::new();
-let position = GeodeticPosition {
-    latitude: 40.7128,
-    longitude: -74.0060,
-    altitude: 0.0,
-};
-let message = builder.build_v3_message(
-    Uuid::new_v4(),
-    position,
-    95, // signal quality
-    1   // sequence number
-)?;
+let position = GeodeticPosition { latitude: 40.7128, longitude: -74.0060, depth: 1.5 };
+let data = MessageBuilder::new().build_v4_message(beacon_uuid, position, 255, 1, unix_time_us())?;
+
+let raw = RawMessage { data, received_at_us: arrival_time_us, transceiver_id: 1, signal_strength: None };
+let message = MessageParser::new().parse_message(&raw)?;
 ```
 
 ### Message Types
 
+#### RawMessage
+```rust
+pub struct RawMessage {
+    pub data: Vec<u8>,
+    pub received_at_us: u64, // when the signal arrived, Unix microseconds
+    pub transceiver_id: u8,
+    pub signal_strength: Option<u8>,
+}
+```
+
+`received_at_us` replaces `timestamp_received`, which was in milliseconds. It must be the time of
+arrival, not of processing, because the range is computed from it.
+
 #### AnchorMessage
 ```rust
 pub struct AnchorMessage {
-    pub anchor_id: u16,
+    pub anchor_id: u16,            // derived from the UUID for V3 and V4, may collide
+    pub beacon_uuid: Option<Uuid>, // V3 and V4 only
+    pub timestamp_ms: u64,         // transmission time, Unix milliseconds
+    pub timestamp_us: u64,         // transmission time, Unix microseconds
     pub position: GeodeticPosition,
-    pub timestamp: SystemTime,
     pub signal_quality: u8,
-    pub sequence_number: u16,
-    pub message_version: MessageVersion,
+    pub message_sequence: u16,
+    pub message_version: u8,
+    pub checksum: u16,
+}
+
+impl AnchorMessage {
+    pub fn source_id(&self) -> String              // unique per beacon: the UUID if there is one
+    pub fn timestamp_resolution_us(&self) -> u64   // V4: 1, V1 and V3: 1000, V2: 1 000 000
 }
 ```
 
 #### GeodeticPosition
 ```rust
 pub struct GeodeticPosition {
-    pub latitude: f64,
-    pub longitude: f64,
-    pub altitude: f64,
+    pub latitude: f64,   // degrees
+    pub longitude: f64,  // degrees
+    pub depth: f64,      // metres, positive down
 }
 ```
 
@@ -101,9 +121,16 @@ pub struct GeodeticPosition {
 ```rust
 pub enum MessageVersion {
     V1,
-    V2,
-    V3, // Supports UUID beacon IDs
+    V2, // whole seconds, unusable for ranging
+    V3, // UUID beacon IDs
+    V4, // V3 with a microsecond timestamp, the default
 }
+```
+
+#### Helpers
+```rust
+pub fn unix_time_us() -> u64                       // current time, Unix microseconds
+pub fn anchor_id_from_uuid(uuid: &Uuid) -> u16     // short ID used by V1 and V2
 ```
 
 ## Transceiver Interface
@@ -205,8 +232,8 @@ pub struct CoordinateSystemManager {
 use shared_positioning::{CoordinateSystemManager, GeodeticPosition};
 
 let coord_manager = CoordinateSystemManager::new();
-let pos1 = GeodeticPosition { latitude: 40.7128, longitude: -74.0060, altitude: 0.0 };
-let pos2 = GeodeticPosition { latitude: 40.7589, longitude: -73.9851, altitude: 0.0 };
+let pos1 = GeodeticPosition { latitude: 40.7128, longitude: -74.0060, depth: 0.0 };
+let pos2 = GeodeticPosition { latitude: 40.7589, longitude: -73.9851, depth: 0.0 };
 
 let distance = coord_manager.calculate_distance(&pos1, &pos2);
 println!("Distance: {:.2} meters", distance);
@@ -222,6 +249,23 @@ pub struct UTMCoordinate {
     pub hemisphere: char, // 'N' or 'S'
 }
 ```
+
+### Geodesy
+
+Conversions on the WGS84 ellipsoid, in `shared_positioning::geodesy`. The local frame is
+East-North-Down in metres, relative to the surface point above `reference`.
+
+```rust
+pub fn geodetic_to_local(position: &GeodeticPosition, reference: &GeodeticPosition) -> Vector3<f64>
+pub fn local_to_geodetic(local: &Vector3<f64>, reference: &GeodeticPosition) -> GeodeticPosition
+pub fn slant_range_m(a: &GeodeticPosition, b: &GeodeticPosition) -> f64  // straight-line distance
+pub fn down_from_depth(east: f64, north: f64, depth: f64) -> f64         // corrects for the curved surface
+```
+
+## Virtual Communication
+
+`encode_frame`, `FrameDecoder`, `IpcMessage` and `VirtualMessage` connect the emulator with the receiver,
+see [IPC protocol](../virtual-receiver-integration.md#ipc-protocol).
 
 ## Error Handling
 
@@ -932,15 +976,17 @@ fn setup_beacon_system() -> Result<(), Box<dyn std::error::Error>> {
             let geodetic_pos = GeodeticPosition {
                 latitude: position.latitude,
                 longitude: position.longitude,
-                altitude: position.altitude,
+                // GPS altitude is relative to the ellipsoid, not to the water
+                depth: transducer_depth_m,
             };
             
             // Build and transmit message
-            let message = message_builder.build_v3_message(
-                Uuid::new_v4(),
+            let message = message_builder.build_v4_message(
+                beacon_id,
                 geodetic_pos,
                 95, // signal quality
-                1   // sequence number
+                1,  // sequence number
+                unix_time_us(), // directly before transmission
             )?;
             
             // Transmit message (would use actual transceiver)

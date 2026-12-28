@@ -16,7 +16,7 @@ The emulator integrates with the existing shared positioning library and mimics 
 
 1. WHEN I run the emulator CLI THEN it SHALL provide commands to create, configure, and manage virtual beacons
 2. WHEN creating a virtual beacon THEN I SHALL be able to specify beacon ID, initial position (latitude, longitude, depth), transmission parameters, and optionally a config file to initialize the beacon
-3. WHEN a virtual beacon is created THEN it SHALL begin transmitting positioning messages using the same format as real beacons (V1, V2, or V3 formats)
+3. WHEN a virtual beacon is created THEN it SHALL begin transmitting positioning messages using the same format as real beacons (V1, V2, V3, or V4 formats, V4 by default)
 4. WHEN managing virtual beacons THEN I SHALL be able to list active beacons, modify their configurations, and stop individual beacons
 5. WHEN the emulator starts THEN it SHALL load any previously saved beacon configurations and resume their operation
 
@@ -104,6 +104,7 @@ The emulator integrates with the existing shared positioning library and mimics 
 4. WHEN multiple virtual receivers connect to the same channel THEN they SHALL all receive the same beacon transmissions simultaneously
 5. WHEN virtual receivers connect to different communication channels THEN they SHALL NOT receive messages from beacons on other channels (channel isolation)
 6. WHEN testing positioning algorithms THEN virtual receivers SHALL be able to perform trilateration and positioning calculations using virtual beacon data
+7. WHEN a virtual receiver states its position on subscribing THEN the emulator SHALL deliver each message with the arrival time that follows from the distance and the sound speed
 
 ### Requirement 9
 

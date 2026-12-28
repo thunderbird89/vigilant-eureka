@@ -102,7 +102,7 @@ graph TB
 
 The shared library (`shared-positioning`) extracts common functionality from the receiver system:
 
-- **Message Parser**: Handles V1/V2 message formats, validation, and checksums
+- **Message Parser**: Handles V1 to V4 message formats, validation, and checksums
 - **Transceiver Interface**: Hardware abstraction for underwater communication
 - **Coordinate System**: GPS coordinate transformations and validation
 - **Error Handling**: Comprehensive error classification and recovery
@@ -125,10 +125,14 @@ The shared library (`shared-positioning`) extracts common functionality from the
 use uuid::Uuid;
 
 pub struct MessageBuilder {
-    pub fn build_v1_message(&self, beacon_id: Uuid, position: GeodeticPosition, 
-                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageError>;
-    pub fn build_v2_message(&self, beacon_id: Uuid, position: GeodeticPosition, 
-                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageError>;
+    pub fn build_v1_message(&self, beacon_id: u16, position: GeodeticPosition,
+                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>;
+    pub fn build_v2_message(&self, beacon_id: u16, position: GeodeticPosition,
+                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>;
+    pub fn build_v3_message(&self, beacon_uuid: Uuid, position: GeodeticPosition,
+                           signal_quality: u8, sequence: u16) -> Result<Vec<u8>, MessageParseError>;
+    pub fn build_v4_message(&self, beacon_uuid: Uuid, position: GeodeticPosition, signal_quality: u8,
+                           sequence: u16, transmit_time_us: u64) -> Result<Vec<u8>, MessageParseError>;
 }
 ```
 
@@ -136,6 +140,10 @@ pub struct MessageBuilder {
 - New message version (V3) with UUID support
 - Backward compatibility with existing V1/V2 formats for receivers
 - Efficient UUID encoding/decoding for underwater transmission
+
+**V4** (50 bytes) is the V3 layout with the transmission time in Unix microseconds instead of milliseconds.
+It is the default: 1 ms is worth 1.5 m of range. V2 states whole seconds and cannot be used for ranging.
+The broadcast depth is the configured transducer depth, not the GPS altitude.
 
 #### Transceiver Interface (Extended from receiver)
 ```rust

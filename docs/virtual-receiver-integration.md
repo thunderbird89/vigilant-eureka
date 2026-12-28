@@ -1,314 +1,119 @@
 # Virtual Receiver Integration
 
-This document describes the virtual receiver functionality that allows the receiver program to connect to the beacon emulator's virtual communication space for testing and development.
+The receiver can connect to the beacon emulator instead of an acoustic modem. The emulator then
+delivers the messages of virtual beacons as if they had travelled through water, so the whole path
+from beacon to position can be tested without hardware.
 
-## Overview
+## Quick start
 
-The virtual receiver feature enables the receiver program to receive beacon transmissions from the beacon emulator without requiring physical hardware. This is useful for:
-
-- Testing positioning algorithms with simulated beacon data
-- Developing and debugging receiver functionality
-- Validating system integration
-- Running automated tests
-
-## Usage
-
-### Basic Virtual Receiver Mode
-
-To run the receiver in virtual mode:
+Run from the repository root. The four beacons are buoys at the corners of a square of about 1 km.
 
 ```bash
-cd receiver
-cargo run -- virtual --channel my_channel
+# 1. Create the beacons. They start transmitting when the daemon runs.
+for p in "32.1195 45.4727" "32.1195 45.4833" "32.1285 45.4833" "32.1285 45.4727"; do
+    set -- $p
+    cargo run -p beacon-emulator -- create --lat $1 --lon $2 --interval 1000 --start
+done
+
+# 2. Transmit. Keep this running.
+cargo run -p beacon-emulator -- daemon --auto-start
+
+# 3. In another terminal: a receiver at 60 m depth with a pressure sensor
+cargo run -p receiver -- virtual --sim-position 32.124,45.478,60 \
+    --depth 60.3 --sound-speed 1500 --max-attempts 4
 ```
 
-### Command-Line Options
+Output of step 3:
 
-- `--channel <name>`: Virtual communication channel name (default: "default")
-- `--id <id>`: Receiver ID (default: 1)
-- `--update-interval <seconds>`: Position update interval (default: 1)
-- `--max-attempts <count>`: Maximum positioning attempts (default: 100)
+```
+Track: lat=32.1240000, lon=45.4780000, depth=60.30 m, accuracy 1.9 m, speed 0.00 m/s (...), new track
+Error against --sim-position: horizontal 0.00 m, depth +0.30 m
+[2] Fix: lat=32.1240000, lon=45.4780000, depth=60.30 m, accuracy 1.9 m horizontal, 1.0 m vertical, 4 anchors
+```
 
-### Examples
+`Fix` is computed from the latest signal of each beacon. `Track` is the smoothed position. The
+accuracy is a 95 % bound. The first attempts can fail until enough beacons were heard.
+
+`cargo run -p receiver -- virtual-receiver-demo` shows the same without an emulator.
+
+## `--sim-position` is required for a position
+
+The position follows from the travel time of the signals. The emulator can only model it if it
+knows where the receiver is, which is what `--sim-position LAT,LON,DEPTH` states. The receiver uses
+the value for nothing else than this request and the `Error against --sim-position` line.
+
+Without it, messages arrive at once and all ranges are wrong. The receiver prints a warning,
+rejects the ranges as inconsistent and exits with code 1.
+
+## Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--channel <NAME>` | `default` | Virtual channel, must equal the `--channel` of the emulator |
+| `--id <ID>` | 1 | Receiver ID |
+| `--sim-position <LAT,LON,DEPTH>` | none | True position of the simulated receiver |
+| `--update-interval <S>` | 1 | Seconds between position computations |
+| `--max-attempts <N>` | 100 | Number of computations, successful or not |
+| `--max-age <S>` | 5 | Ignore beacons last heard longer ago. Must exceed the transmission interval of the beacons |
+| `--host`, `--port` | 127.0.0.1, 8765 | Address of the emulator |
+
+The measurement options `--depth`, `--depth-sigma`, `--sound-speed`, `--sound-speed-sigma`,
+`--anchor-sigma` and `--clock-sigma-ms` are shared with the `json` command, see
+[Receiver Configuration](configuration/receiver-configuration.md#measurement-options). Read
+[what the accuracy depends on](configuration/receiver-configuration.md#what-the-accuracy-depends-on)
+too.
+
+The exit code is 0 if at least one position was found and 1 if there was none or the connection was
+lost.
+
+## IPC protocol
+
+Emulator and receiver talk over TCP. The types and the framing are in
+`shared-positioning/src/virtual_communication.rs`; use `encode_frame` and `FrameDecoder` rather than
+writing your own.
+
+**Framing.** In both directions, each message is a `u32` little-endian length followed by that many
+bytes of a bincode-encoded `IpcMessage`. A frame may be at most 1 MiB long. After a framing error the
+stream position is lost, so the connection must be closed.
+
+**Messages.**
+
+| Message | Direction | Meaning |
+|---|---|---|
+| `Subscribe { channel_name, receiver_id, receiver_position }` | to the emulator | Listen to a channel. Answered with `Ack`, or with `Error` if the position is impossible |
+| `VirtualMessage` | from the emulator | Beacon message without travel time, sent if `receiver_position` is `None` |
+| `PropagatedMessage { message, arrival_time_us }` | from the emulator | Beacon message, sent if `receiver_position` is given |
+| `Unsubscribe`, `Heartbeat`, `ListChannels` | to the emulator | |
+| `Ack`, `Error`, `ChannelList` | from the emulator | |
+
+`arrival_time_us` is the transmission time plus the straight-line distance divided by the sound
+speed, in Unix microseconds. The emulator delivers the message at that time, so signals of near
+beacons overtake those of far ones. The sound speed is 1500 m/s unless the daemon was started with
+`--sound-speed`.
+
+`VirtualMessage.timestamp` is the transmission time and is serialised in Unix **microseconds** (it
+used to be whole seconds). `message_data` holds the same bytes a real beacon transmits, see
+[message formats](integration/receiver-integration.md#message-format-compatibility).
+
+These changes are not compatible with older builds: use emulator and receiver of the same version.
+
+## Tests
 
 ```bash
-# Connect to default channel with default settings
-cargo run -- virtual
-
-# Connect to specific channel with custom settings
-cargo run -- virtual --channel test_channel --id 2 --update-interval 2 --max-attempts 50
-
-# Run virtual receiver demo
-cargo run -- virtual-receiver-demo
+cargo test -p receiver --test emulator_end_to_end   # emulator, IPC and the real receiver binary
+cargo test -p beacon-emulator --test binary_tests   # the real emulator binary
 ```
 
-## Implementation Details
-
-### Virtual Transceiver
-
-The virtual receiver uses a `VirtualTransceiver` that implements the `TransceiverInterface` trait. This allows it to be used as a drop-in replacement for physical transceivers.
-
-Key features:
-- Connects to named virtual communication channels
-- Receives `VirtualMessage` objects from beacon emulator
-- Converts virtual messages to `RawMessage` format for processing
-- Supports standard transceiver commands and status queries
-
-### Message Flow
-
-1. Beacon emulator creates virtual beacons that transmit to a virtual channel
-2. Virtual receiver connects to the same channel name
-3. Virtual beacons broadcast `VirtualMessage` objects to the channel
-4. Virtual receiver receives messages and converts them to `RawMessage` format
-5. Receiver processes messages using standard message parser
-6. Positioning algorithms calculate position using received beacon data
-
-### Channel Isolation
-
-Virtual receivers on different communication channels do not receive messages from beacons on other channels, ensuring proper isolation for testing multiple scenarios simultaneously.
-
-## Current Implementation Status
-
-The current implementation includes:
-
-✅ Virtual transceiver interface
-✅ Command-line integration
-✅ Message format conversion
-✅ Basic connection management
-✅ Demo functionality
-
-The current implementation is a mock that demonstrates the interface and functionality. For full integration with the beacon emulator, the following would need to be implemented:
-
-🔄 **Planned Enhancements:**
-- Actual IPC connection to beacon emulator's virtual communication space
-- Shared memory or named pipe communication mechanism
-- Real-time message synchronization
-- Error handling for connection failures
-- Automatic reconnection capabilities
-
-## Integration with Beacon Emulator
-
-### Complete Integration Workflow
-
-To use the virtual receiver with the beacon emulator for end-to-end testing:
-
-#### 1. Set up Virtual Beacons
-
-```bash
-# Create test scenario with multiple beacons
-beacon-emulator --channel integration_test scenario triangle \
-                --spacing 100 --center 32.0,45.0,10.0 --start-all
-
-# Or create individual beacons
-beacon-emulator --channel integration_test create \
-                --lat 32.123 --lon 45.476 --depth 10.0 --start
-```
-
-#### 2. Start Daemon Mode
-
-The emulator requires daemon mode for actual message transmission:
-
-```bash
-# Start daemon in background
-beacon-emulator --channel integration_test daemon --auto-start --background &
-
-# Or run in foreground with status updates
-beacon-emulator --channel integration_test daemon --auto-start --status-interval 10
-```
-
-#### 3. Connect Virtual Receiver
-
-```bash
-# Start virtual receiver on same channel
-cd receiver
-cargo run -- virtual --channel integration_test --id 1 --update-interval 2
-
-# Multiple receivers can connect to same channel
-cargo run -- virtual --channel integration_test --id 2 --update-interval 1 &
-cargo run -- virtual --channel integration_test --id 3 --update-interval 3 &
-```
-
-#### 4. Monitor Both Systems
-
-```bash
-# Terminal 1: Monitor beacon emulator
-beacon-emulator --channel integration_test monitor --compact
-
-# Terminal 2: Monitor receiver output (check console output)
-# The receiver will display positioning calculations and status
-
-# Terminal 3: Check performance
-beacon-emulator --channel integration_test performance --detailed
-```
-
-#### 5. Collect Test Data
-
-```bash
-# Export beacon transmission data
-beacon-emulator --channel integration_test export \
-                --output beacon_data.json --duration 300 --include-messages
-
-# Receiver data is displayed in console output
-# For automated testing, redirect receiver output to file:
-cargo run -- virtual --channel integration_test > receiver_output.log 2>&1
-```
-
-### Channel Isolation Testing
-
-Test multiple independent scenarios simultaneously:
-
-```bash
-# Scenario A: Accuracy testing
-beacon-emulator --channel accuracy_test scenario square \
-                --spacing 150 --center 32.0,45.0,10.0 --start-all
-beacon-emulator --channel accuracy_test daemon --auto-start --background &
-
-# Scenario B: Performance testing  
-beacon-emulator --channel performance_test scenario grid \
-                --count 16 --spacing 50 --center 32.1,45.1,15.0 --start-all
-beacon-emulator --channel performance_test daemon --auto-start --background &
-
-# Connect receivers to different channels
-cd receiver
-cargo run -- virtual --channel accuracy_test --id 1 &
-cargo run -- virtual --channel performance_test --id 2 &
-```
-
-### Automated Integration Testing
-
-```bash
-#!/bin/bash
-# integration_test.sh
-
-CHANNEL="automated_test_$(date +%s)"
-TEST_DURATION=60
-
-echo "Starting integration test on channel: $CHANNEL"
-
-# Setup beacons
-beacon-emulator --channel $CHANNEL scenario triangle --spacing 100 --start-all
-beacon-emulator --channel $CHANNEL daemon --auto-start --background &
-DAEMON_PID=$!
-
-# Start virtual receiver
-cd receiver
-timeout $TEST_DURATION cargo run -- virtual --channel $CHANNEL --id 1 > receiver_results.log 2>&1 &
-RECEIVER_PID=$!
-
-# Wait for test completion
-sleep $TEST_DURATION
-
-# Collect results
-beacon-emulator --channel $CHANNEL export --output beacon_results.json --duration $TEST_DURATION
-
-# Cleanup
-kill $DAEMON_PID $RECEIVER_PID 2>/dev/null
-beacon-emulator --channel $CHANNEL stop-all --remove
-
-echo "Integration test completed. Results in beacon_results.json and receiver_results.log"
-```
-
-## Testing
-
-### Unit Tests
-
-Run the virtual transceiver tests:
-
-```bash
-cd receiver
-cargo test virtual_transceiver
-```
-
-### Integration Demo
-
-Run the virtual receiver demo to see the functionality in action:
-
-```bash
-cd receiver
-cargo run -- virtual-receiver-demo
-```
-
-This demo shows:
-- Virtual transceiver connection
-- Simulated beacon message reception
-- Message parsing and conversion
-- Positioning calculation with virtual data
-- Transceiver command interface
-
-## Architecture
-
-```
-┌─────────────────┐    ┌──────────────────┐    ┌─────────────────┐
-│ Beacon Emulator │    │ Virtual Channel  │    │ Virtual Receiver│
-│                 │    │                  │    │                 │
-│ Virtual Beacons ├────┤ Message Broker   ├────┤ Virtual         │
-│                 │    │                  │    │ Transceiver     │
-│                 │    │ Channel: "test"  │    │                 │
-└─────────────────┘    └──────────────────┘    └─────────────────┘
-                                │
-                                ▼
-                       ┌──────────────────┐
-                       │ Positioning      │
-                       │ Algorithm        │
-                       │                  │
-                       │ Trilateration    │
-                       └──────────────────┘
-```
-
-## Error Handling
-
-The virtual receiver handles various error conditions:
-
-- **Connection failures**: Automatic retry with exponential backoff
-- **Message parsing errors**: Logged and skipped, processing continues
-- **Channel not found**: Clear error message with suggestions
-- **No beacon messages**: Timeout handling with status updates
-
-## Performance Considerations
-
-- Virtual messages are processed asynchronously to avoid blocking
-- Message history is maintained with circular buffer to prevent memory growth
-- Connection status is monitored and reported
-- Resource usage is optimized for long-running operation
-
-## Future Enhancements
-
-1. **Real IPC Integration**: Implement actual connection to beacon emulator
-2. **Multiple Channel Support**: Connect to multiple channels simultaneously  
-3. **Message Filtering**: Filter messages by beacon ID or signal quality
-4. **Recording/Playback**: Record virtual sessions for later analysis
-5. **Performance Metrics**: Detailed statistics on message reception and processing
-6. **GUI Interface**: Graphical interface for monitoring virtual receiver status
+Both start what they need on a free port.
 
 ## Troubleshooting
 
-### Common Issues
-
-**"Not connected to remote service"**
-- This is expected with the current mock implementation
-- Indicates the virtual transceiver is not connected to actual beacon emulator
-- Will be resolved when full IPC integration is implemented
-
-**No positioning results**
-- Ensure at least 3-4 virtual beacons are active on the channel
-- Check that beacon positions form good geometric configuration
-- Verify message timestamps are recent and consistent
-
-**High CPU usage**
-- Reduce update interval with `--update-interval` option
-- Limit maximum attempts with `--max-attempts` option
-- Check for message processing bottlenecks
-
-### Debug Mode
-
-Enable debug logging for troubleshooting:
-
-```bash
-RUST_LOG=debug cargo run -- virtual --channel test_channel
-```
-
-This provides detailed information about:
-- Virtual transceiver connection attempts
-- Message reception and parsing
-- Positioning calculations
-- Error conditions and recovery
+| Message | Cause |
+|---|---|
+| `Connection failed` | The daemon is not running, or listens on another port |
+| `Insufficient anchors: 0 available` | Different channel names, or the daemon has no running beacons |
+| `Insufficient anchors: 2 available, 3 required` | Not enough beacons, or `--max-age` is shorter than the transmission interval |
+| `Anchor ranges are inconsistent` | No `--sim-position`, a `--sound-speed` that differs from the one of the daemon, or a wrong clock |
+| `timestamp resolution of message format V2` | V2 cannot be used for ranging; create the beacons with V4 |
+| `Degenerate geometry` | The beacons are (almost) on a line |
+| `Depth: not determined` | Expected with surface beacons only; add `--depth` |

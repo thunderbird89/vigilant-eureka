@@ -99,6 +99,10 @@ graph LR
     VCS --> VR2
 ```
 
+Receivers connect over TCP with length-prefixed frames. A receiver that states its position on subscribing
+gets each message as `PropagatedMessage` at its arrival time: transmission time plus slant range divided by
+the sound speed. Without a position it gets `VirtualMessage` at once, which cannot be used for ranging.
+
 ## Components and Interfaces
 
 ### CLI Interface
@@ -154,9 +158,9 @@ pub enum EmulatorCommand {
         #[arg(long, default_value = "5000")]
         interval: u32,
         
-        /// Message version (V1, V2, V3)
-        #[arg(long, default_value = "V3")]
-        version: MessageVersion,
+        /// Message version (v1, v2, v3, v4), from --config if omitted, else v4
+        #[arg(long)]
+        version: Option<MessageVersion>,
     },
     
     /// List active virtual beacons
@@ -378,17 +382,19 @@ impl VirtualBeacon {
     
     async fn transmit_message(&mut self) -> Result<(), EmulatorError> {
         // Build message using shared library
-        let message = self.message_builder.build_v3_message(
+        let transmit_time_us = unix_time_us();
+        let message = self.message_builder.build_v4_message(
             self.id,
             self.position,
             255, // Full signal quality for virtual beacons
             self.sequence_number,
+            transmit_time_us,
         ).map_err(|e| EmulatorError::MessageBuildError(e.to_string()))?;
         
         // Transmit to virtual channel
         self.virtual_channel.broadcast_message(VirtualMessage {
             beacon_id: self.id,
-            timestamp: std::time::SystemTime::now(),
+            timestamp: UNIX_EPOCH + Duration::from_micros(transmit_time_us),
             position: self.position,
             message_data: message,
             signal_quality: 255,
@@ -861,7 +867,7 @@ impl EmulatorTestHarness {
         let position = GeodeticPosition {
             latitude: 32.123,
             longitude: 45.476,
-            altitude: -10.0,
+            depth: 10.0,
         };
         
         self.emulator.create_beacon(None, position, None).await
@@ -928,7 +934,7 @@ fn generate_scenario_positions(
                 positions.push(GeodeticPosition {
                     latitude: center.latitude + lat_offset,
                     longitude: center.longitude + lon_offset,
-                    altitude: center.altitude,
+                    depth: center.depth,
                 });
             }
             
@@ -948,25 +954,25 @@ fn generate_scenario_positions(
                     latitude: center.latitude + half_spacing / 111_132.0,
                     longitude: center.longitude + half_spacing / 
                         (111_320.0 * center.latitude.to_radians().cos()),
-                    altitude: center.altitude,
+                    depth: center.depth,
                 },
                 GeodeticPosition {
                     latitude: center.latitude + half_spacing / 111_132.0,
                     longitude: center.longitude - half_spacing / 
                         (111_320.0 * center.latitude.to_radians().cos()),
-                    altitude: center.altitude,
+                    depth: center.depth,
                 },
                 GeodeticPosition {
                     latitude: center.latitude - half_spacing / 111_132.0,
                     longitude: center.longitude + half_spacing / 
                         (111_320.0 * center.latitude.to_radians().cos()),
-                    altitude: center.altitude,
+                    depth: center.depth,
                 },
                 GeodeticPosition {
                     latitude: center.latitude - half_spacing / 111_132.0,
                     longitude: center.longitude - half_spacing / 
                         (111_320.0 * center.latitude.to_radians().cos()),
-                    altitude: center.altitude,
+                    depth: center.depth,
                 },
             ];
             
@@ -984,7 +990,7 @@ fn generate_scenario_positions(
                 positions.push(GeodeticPosition {
                     latitude: center.latitude + lat_offset,
                     longitude: center.longitude,
-                    altitude: center.altitude,
+                    depth: center.depth,
                 });
             }
             
@@ -1011,7 +1017,7 @@ fn generate_scenario_positions(
                     positions.push(GeodeticPosition {
                         latitude: center.latitude + lat_offset,
                         longitude: center.longitude + lon_offset,
-                        altitude: center.altitude,
+                        depth: center.depth,
                     });
                 }
             }

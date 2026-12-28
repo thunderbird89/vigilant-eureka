@@ -23,8 +23,8 @@ The beacon system is designed to run on microcomputer hardware such as ESP01 or 
 
 #### Acceptance Criteria
 
-1. WHEN a beacon is operational THEN it SHALL transmit messages using the same format as specified in the receiver's message parser (Version 1 and Version 2 formats)
-2. WHEN transmitting messages THEN the beacon SHALL include its current GPS position, timestamp, signal quality, and unique beacon ID
+1. WHEN a beacon is operational THEN it SHALL transmit messages using the same format as specified in the receiver's message parser (Version 1 to Version 4 formats, Version 4 by default)
+2. WHEN transmitting messages THEN the beacon SHALL include its current GPS position, transducer depth, transmission time, signal quality, and unique beacon ID
 3. WHEN operating THEN the beacon SHALL maintain message transmission intervals of 1-10 seconds (configurable)
 4. WHEN transmitting THEN the beacon SHALL calculate and include proper CRC16 checksums for message integrity
 5. WHEN message sequence numbers reach maximum value THEN the beacon SHALL roll over sequence numbers gracefully

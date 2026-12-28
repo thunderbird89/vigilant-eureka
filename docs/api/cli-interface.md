@@ -645,7 +645,7 @@ beacon_id = "12345678-1234-5678-9abc-123456789abc"
 [transmission]
 interval_ms = 5000
 power_level = 80
-message_version = "V3"
+message_version = "V4"
 retry_attempts = 3
 
 [gps]
@@ -687,6 +687,7 @@ shutdown_delay_s = 30
 emergency_contacts = ["emergency@example.com"]
 
 [hardware]
+transducer_depth_m = 1.5  # set to the real depth, it is broadcast
 power_management_enabled = true
 watchdog_enabled = true
 watchdog_timeout_s = 60

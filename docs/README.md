@@ -21,8 +21,9 @@ This directory contains comprehensive documentation for the underwater positioni
 - [Power Management](hardware/power-management.md) - Power optimization and battery management
 
 ### Integration and Compatibility
-- [Receiver Integration](integration/receiver-integration.md) - Integration with receiver systems
-- [Message Format Compatibility](integration/message-formats.md) - Message format specifications and compatibility
+- [Receiver Configuration](configuration/receiver-configuration.md) - Receiver commands and options, and what the accuracy depends on. **Read this before relying on a position**
+- [Receiver Integration](integration/receiver-integration.md) - Message format specifications and integration with receiver systems
+- [Virtual Receiver Integration](virtual-receiver-integration.md) - Receiver with the beacon emulator, IPC protocol
 - [System Architecture](integration/system-architecture.md) - Overall system architecture and component interaction
 
 ### Troubleshooting and Maintenance

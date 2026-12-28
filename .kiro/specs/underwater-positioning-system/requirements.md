@@ -28,7 +28,7 @@ The current prototype validates the theoretical feasibility through trilateratio
 
 1. WHEN interfacing with JANUS transceivers THEN the system SHALL communicate via standard interfaces (UART, I2C, SPI)
 2. WHEN receiving data from transceivers THEN the system SHALL parse structured messages containing anchor ID, timestamp, and position data
-3. WHEN processing anchor messages THEN the system SHALL handle timing data with millisecond precision as provided by the transceiver
+3. WHEN processing anchor messages THEN the system SHALL handle timing data with microsecond precision (message format V4), or with the precision the format provides
 4. WHEN multiple transceivers are connected THEN the system SHALL manage concurrent data streams from different anchor sources
 5. WHEN transceiver communication fails THEN the system SHALL detect and report communication errors with specific transceiver identification
 

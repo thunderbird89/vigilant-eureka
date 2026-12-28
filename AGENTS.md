@@ -6,19 +6,22 @@ of truth; `CLAUDE.md` imports it. Edit shared guidance here, not there.
 ## Project
 
 Underwater positioning system in Rust. Surface beacons broadcast their position
-and a timestamp; a submerged receiver computes its own position by trilateration
-from signal travel time. **Divers may depend on the output for their safety**: an
+and the time of transmission; a submerged receiver computes its own position from
+the travel time of the signals. Its clock must be synchronised with the beacons. **Divers may depend on the output for their safety**: an
 explicit error is always better than a plausible but wrong position.
 
 | Crate | Role |
 |---|---|
 | `shared-positioning` | Library used by all others: message formats, coordinates, config, errors, GPS/power/comms/transceiver traits and their mocks |
 | `beacon` | Beacon controller, fleet deployment and CLI (lib + bin) |
-| `receiver` | Trilateration, filtering, degradation handling, virtual transceiver (**bin only**, no lib target) |
+| `receiver` | Position solver (`solver.rs`), live positioning (`live.rs`), tracking, degradation handling, virtual transceiver (**bin only**, no lib target) |
 | `beacon-emulator` | Virtual beacons, scenarios and an IPC server for hardware-free testing (lib + bin) |
 
-`beacon-emulator` and `receiver` talk over TCP on `127.0.0.1:8765`, exchanging the
-`IpcMessage` type from `shared-positioning/src/virtual_communication.rs`.
+`beacon-emulator` and `receiver` talk over TCP on `127.0.0.1:8765`, exchanging
+`IpcMessage` from `shared-positioning/src/virtual_communication.rs`. TCP does not keep
+message boundaries: always use `encode_frame` and `FrameDecoder`.
+
+Every position comes from `solver::solve`. Do not add a second algorithm.
 
 Requirements and designs are in `.kiro/specs/*/`, user documentation in `docs/`.
 
@@ -32,8 +35,10 @@ cargo test -p <crate>                          # one crate
 cargo test -p <crate> <name_substring>         # one test
 cargo test --workspace --no-fail-fast          # everything
 cargo clippy -p <crate> --all-targets
-cargo run -p receiver -- json receiver/anchors.json 1723111199990
+cargo run -p receiver -- json receiver/anchors.json 1723111199990 --depth 60.2 --sound-speed 1500
 cargo run -p beacon-emulator -- daemon --auto-start
+cargo run -p receiver -- virtual --sim-position 32.124,45.478,60   # needs the daemon with beacons
+cargo run --release -p receiver -- accuracy-validation             # after changing the solver
 ```
 
 Coverage (once: `rustup component add llvm-tools && cargo install cargo-llvm-cov --locked`):
@@ -42,6 +47,8 @@ Coverage (once: `rustup component add llvm-tools && cargo install cargo-llvm-cov
 cargo llvm-cov -p <crate> --summary-only       # per-file table
 cargo llvm-cov --workspace --lib --bins --tests --fail-under-lines 85 --fail-under-functions 90
 ```
+
+`docs/virtual-receiver-integration.md` has a complete emulator and receiver example.
 
 Do not use `run_tests.sh` as a gate: its repeated `cd` calls break after the first step.
 
@@ -52,7 +59,7 @@ Targets, workspace-wide:
 - **Line coverage above 85%**
 - **Function/method coverage above 90%**
 
-The existing code is below both (see Known issues). Until it catches up, new and
+The existing code is below both except in `receiver` (see Known issues). Until it catches up, new and
 changed code must meet the targets, and no change may lower a crate's coverage.
 
 Use all three kinds of test. Each finds faults the others miss:
@@ -65,7 +72,7 @@ Use all three kinds of test. Each finds faults the others miss:
 
 Properties worth having:
 
-- build → parse returns the original message for V1, V2 and V3, within each format's precision
+- build → parse returns the original message for V1 to V4, within each format's precision
 - corrupting any byte of a message, or passing arbitrary bytes, yields `Err`, never a panic
 - geodetic → local → geodetic returns the original position within a stated tolerance
 - trilateration recovers a known position from synthetic timestamps, and rejects degenerate anchor geometry
@@ -83,9 +90,12 @@ Rules:
 
 ## Conventions
 
-- Depth is in metres, positive **down**. Latitude and longitude are in degrees. Timestamps are Unix milliseconds unless a name says otherwise. The local frame is East-North-Down.
+- Depth is in metres, positive **down**. Latitude and longitude are in degrees. Timestamps say their unit in the name (`_us`, `_ms`); arrival and transmission times are Unix microseconds. The local frame is East-North-Down.
 - 1 ms of timing error is about 1.5 m of range error (sound travels at ~1500 m/s in water). Treat any loss of time precision as a correctness bug.
-- Wire messages are little-endian, end in a CRC-16, and have fixed lengths: V1 36 bytes, V2 23, V3 50. Never change an existing layout; add a version.
+- Wire messages are little-endian, end in a CRC-16, and have fixed lengths: V1 36 bytes, V2 23, V3 50, V4 50. V4 is the default: V3 with a microsecond timestamp. V2 has whole seconds and is unusable for ranging. Never change an existing layout; add a version.
+- Take the transmission time directly before transmitting, and the arrival time when the signal arrives. Never derive a range from the time of processing.
+- The broadcast depth is `hardware.transducer_depth_m`, never the GPS altitude.
+- Tell beacons apart by `AnchorMessage::source_id()`, not by `anchor_id`, which can collide.
 - Types used by more than one crate belong in `shared-positioning`. Do not redefine them locally; duplicated IPC types have already broken compatibility once.
 - Return typed errors (`PositioningError`, `BeaconError`, `EmulatorError`). No `unwrap`, `expect` or `panic!` on runtime input outside tests.
 - Do not hold a `tokio::sync` lock guard while awaiting a method that takes the same lock.
@@ -100,14 +110,14 @@ Rules:
 Measured 2026-12-28. Remove an entry when you fix it. Do not mistake these for
 regressions from your change, and do not add to them.
 
-- **`beacon` binary does not compile**: `create_beacon_controller` in `beacon/src/main.rs` omits newer `GpsConfig` fields. The library compiles.
-- **Test targets that do not compile**: all of `beacon`'s, and `beacon-emulator`'s `cli_workflow_tests`. Benches in `beacon` and `shared-positioning` do not compile either. As a result `cargo test --workspace` and the workspace coverage command fail at build.
-- **`performance::tests::test_memory_tracker` hangs**: a real deadlock. `MemoryTracker::track_*` and `untrack_*` in `beacon-emulator/src/performance.rs` hold a write lock while `update_total_usage` reads the same lock. `emulator.rs` calls them too. Until fixed, pass `-- --skip test_memory_tracker`.
-- **Failing in `beacon-emulator`**: `test_beacon_config_update`, `test_mock_utils`, `test_triangle_scenario_creation`, `test_beacon_config_file_integration`, `test_emulator_config_integration`. `test_beacon_message_transmission` is timing-dependent and fails under load.
-- **Failing in `receiver`**: 8 `virtual_transceiver` tests need an emulator on port 8765. Two still fail with one: `..._connection` does not await `disconnect()`, and `..._reset` uses `block_in_place`, which panics on the single-threaded test runtime.
-- **Coverage**: 48.9% lines, 52.0% functions, excluding `beacon`, which cannot be measured yet. `proptest` is a dev-dependency of every crate except `receiver`, but no property tests exist.
-- **`receiver/src/coordinate_system.rs` and `receiver/src/error_handling.rs` are dead code**, not declared as modules. Edit the `shared-positioning` versions.
-- **`VirtualMessage.timestamp` is serialised in whole seconds**, too coarse for ranging. Use the millisecond timestamp inside `message_data`.
+- **Three anchors and a depth sensor hide a faulty anchor**: `solver.rs` warns that a fault would go unnoticed only if the redundancy is 0. The depth sensor raises it to 1, but hardly checks the ranges: a signal 30 ms late moves the sample position by 28 m at a stated accuracy of 3.3 m, without a warning.
+- **A beacon without GPS keeps broadcasting its last position**: `gps.max_fix_age_s` is not enforced, and `transmission_manager` sends queued positions without checking their age.
+- **`transducer_depth_m` defaults to 0** and nothing warns if it was never set.
+- **`emergency_beacon.rs`** sends DISTRESS and EMRG_ID messages as JSON, which `MessageParser` cannot read, reports a missing position as 0, 0, 0, and blocks while it retries.
+- **The demo recovery strategies in `shared-positioning/src/error_handling.rs`** suggest fewer anchors or stale data. The receiver does not act on them; do not wire them up.
+- **`beacon-emulator`**: `status` and `list` always show 0 messages sent and the starting position. The daemon keeps running without IPC if the port is taken. `daemon --auto-start` prints "already running" for beacons that did start.
+- **Coverage**: 68.9% lines, 71.6% functions over the whole workspace. By crate: `receiver` 92.2 / 92.7, `shared-positioning` 68.0 / 63.6, `beacon-emulator` 64.6 / 74.0, `beacon` 49.3 / 49.2. So `--fail-under` still fails. Lowest: `beacon`'s `cli.rs` and `main.rs`, `beacon-emulator`'s `daemon_server.rs`, `monitor.rs` and `scenario_templates.rs`, and `shared-positioning`'s `config.rs`, all 0%. The system tests stop the emulator daemon by killing it, so what runs in it is not counted.
+- **Compiler warnings**: `shared-positioning`, `beacon` and `beacon-emulator` have dozens of unused imports and variables.
 
 ## Before you finish
 

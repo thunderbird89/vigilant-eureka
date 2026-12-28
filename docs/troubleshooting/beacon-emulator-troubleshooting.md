@@ -236,7 +236,7 @@ netstat -ln | grep 8765
 
 # Check channel names match
 beacon-emulator --channel test_channel list
-# Should match receiver: cargo run -- virtual --channel test_channel
+# Should match receiver: cargo run -p receiver -- virtual --channel test_channel ...
 
 # Check for firewall issues
 telnet localhost 8765
@@ -248,14 +248,14 @@ telnet localhost 8765
 ```bash
 # Ensure same channel name
 beacon-emulator --channel my_channel daemon --auto-start &
-cd receiver && cargo run -- virtual --channel my_channel
+cargo run -p receiver -- virtual --channel my_channel --sim-position 32.0002,45.0002,30 --depth 30
 ```
 
 **B. Port Conflicts**
 ```bash
 # Use different port
 beacon-emulator --ipc-port 8766 daemon --auto-start &
-# Update receiver configuration accordingly
+cargo run -p receiver -- virtual --port 8766 --sim-position 32.0002,45.0002,30 --depth 30
 ```
 
 **C. Restart IPC Server**
@@ -403,7 +403,7 @@ beacon-emulator list | wc -l
 beacon-emulator stop <beacon-id>
 
 # Or use scenarios with fewer beacons
-beacon-emulator scenario triangle  # 3 beacons instead of grid
+beacon-emulator scenario triangle --count 3  # 3 beacons instead of grid
 ```
 
 **B. Optimize Intervals**
@@ -469,7 +469,7 @@ beacon-emulator monitor --show-messages
 # Verify channel names match
 beacon-emulator --channel test_channel list
 # vs
-cd receiver && cargo run -- virtual --channel test_channel
+cargo run -p receiver -- virtual --channel test_channel --sim-position 32.0002,45.0002,30
 
 # Check IPC server status
 netstat -ln | grep 8765
@@ -482,7 +482,7 @@ netstat -ln | grep 8765
 # Use same channel for both
 CHANNEL="integration_test"
 beacon-emulator --channel $CHANNEL daemon --auto-start &
-cd receiver && cargo run -- virtual --channel $CHANNEL
+cargo run -p receiver -- virtual --channel $CHANNEL --sim-position 32.0002,45.0002,30 --depth 30
 ```
 
 **B. Check Beacon Status**
@@ -503,8 +503,17 @@ pkill -f receiver
 # Restart in order
 beacon-emulator daemon --auto-start &
 sleep 2
-cd receiver && cargo run -- virtual
+cargo run -p receiver -- virtual --sim-position 32.0002,45.0002,30 --depth 30
 ```
+
+### Receiver Finds No Position
+
+**Problem:** The virtual receiver receives messages but prints `No position`.
+
+The message names the reason. The usual ones are a missing `--sim-position` (the emulator then does not
+model travel time, and the ranges are inconsistent), a `--sound-speed` that differs from the one of the
+daemon, beacons on a line, and V2 beacons. See the
+[table of messages](../virtual-receiver-integration.md#troubleshooting).
 
 ### Message Format Incompatibility
 
@@ -525,8 +534,14 @@ beacon-emulator monitor --show-messages
 
 **A. Ensure Compatible Message Versions**
 ```bash
-# Use V3 messages (most compatible)
-beacon-emulator update <beacon-id> --version V3 --restart
+# The version cannot be changed later. Replace the beacon; V4 is the default
+beacon-emulator remove <beacon-id> --force
+beacon-emulator create --lat 32.0 --lon 45.0 --version v4 --start
+```
+
+Emulator and receiver must be of the same version, because the IPC protocol changed with V4:
+```bash
+cargo build -p beacon-emulator -p receiver
 ```
 
 **B. Validate Message Format**
@@ -712,7 +727,7 @@ beacon-emulator --automation-mode --non-interactive create --lat 32.0 --lon 45.0
 
 # Script with error handling
 beacon-emulator reset --force || exit 1
-beacon-emulator scenario triangle --start-all || exit 1
+beacon-emulator scenario triangle --count 3 --start-all || exit 1
 ```
 
 This troubleshooting guide covers the most common issues and provides systematic approaches to diagnosis and resolution. For additional help, enable debug logging and examine the detailed error messages.

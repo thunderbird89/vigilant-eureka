@@ -391,7 +391,7 @@ beacon monitor --transmission --errors-only
 #### 1. Message Format Issues
 ```bash
 # Verify message version compatibility
-beacon config update transmission.message_version "V3"
+beacon config update transmission.message_version "V4"  # V2 is unusable for ranging
 
 # Enable message validation
 beacon config update transmission.message_validation_enabled true

@@ -23,6 +23,10 @@ fn run_json(anchors: &[(f64, f64, f64)]) -> Output {
 
 /// Likewise, but the signal of the first anchor arrives `late_ms` late.
 fn run_json_with_late_signal(anchors: &[(f64, f64, f64)], late_ms: u64) -> Output {
+    run_text(&anchors_json(anchors, late_ms))
+}
+
+fn anchors_json(anchors: &[(f64, f64, f64)], late_ms: u64) -> String {
     let anchors: Vec<_> = anchors
         .iter()
         .enumerate()
@@ -36,13 +40,17 @@ fn run_json_with_late_signal(anchors: &[(f64, f64, f64)], late_ms: u64) -> Outpu
             })
         })
         .collect();
-    run_text(&serde_json::json!({ "anchors": anchors }).to_string())
+    serde_json::json!({ "anchors": anchors }).to_string()
 }
 
 fn run_text(json: &str) -> Output {
+    run_text_with(json, &[])
+}
+
+fn run_text_with(json: &str, options: &[&str]) -> Output {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(json.as_bytes()).unwrap();
-    run(&["json", file.path().to_str().unwrap(), &RECEIVER_TIME_MS.to_string()])
+    run(&[&["json", file.path().to_str().unwrap(), &RECEIVER_TIME_MS.to_string()], options].concat())
 }
 
 fn stdout(output: &Output) -> String {
@@ -97,14 +105,24 @@ fn json_takes_temperature_and_salinity() {
     let text = stdout(&run_at("13"));
     assert!((number_after(&text, "salinity: ") - 1500.0).abs() < 1.0, "{text}");
     assert_finds_the_truth(&text);
-    // The temperature of the surface can be 7 C above the mean of layered water. With
-    // too small a default error, the depth sensor was suspected instead.
-    let text = stdout(&run_at("20"));
+    assert_fails(&run_at("68"), "water_temp");
+    assert_fails(&run_at("-2"), "water_temp");
+}
+
+/// The surface can be 7 C warmer than the mean of layered water. The default error
+/// allows for it; with a smaller one, the solver suspects the depth sensor.
+#[test]
+fn surface_temperature_of_layered_water_does_no_harm() {
+    let surface = [(32.1195, 45.4727, 0.0), (32.1195, 45.4833, 0.0), (32.1285, 45.4833, 0.0), (32.1285, 45.4727, 0.0)];
+    let warm = ["--depth", "60.2", "--water-temp", "20", "--salinity", "35"];
+    let text = stdout(&run_text_with(&anchors_json(&surface, 0), &warm));
     assert_finds_the_truth(&text);
     assert!((number_after(&text, "Depth: ") - TRUTH.depth).abs() < 1.0, "{text}");
     assert!(!text.contains("Disagrees"), "{text}");
-    assert_fails(&run_at("68"), "water_temp");
-    assert_fails(&run_at("-2"), "water_temp");
+
+    let overconfident = [&warm[..], &["--water-temp-sigma", "1"]].concat();
+    let output = run_text_with(&anchors_json(&surface, 0), &overconfident);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Depth: 6"), "{output:?}");
 }
 
 #[test]

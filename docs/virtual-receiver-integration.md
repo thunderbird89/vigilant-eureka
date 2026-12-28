@@ -116,7 +116,7 @@ Both start what they need on a free port.
 | `Insufficient anchors: 0 available` | Different channel names, or the daemon has no running beacons |
 | `Insufficient anchors: 2 available, 3 required` | Not enough beacons, or `--max-age` is shorter than the transmission interval |
 | `Anchor ranges are inconsistent` | No `--sim-position`, a `--sound-speed` that differs from the one of the daemon, a wrong clock, or a faulty beacon. With four or five beacons, a faulty one usually leads to no position. It is excluded only if at least five others remain |
-| `Position too uncertain to report` | Usually `--depth` and `--sound-speed` are missing and the receiver is not near the centre of the beacons: pass at least one of them, better both. Otherwise the signals are old (transmit more often), or the beacons do not surround the receiver |
+| `Position too uncertain to report` | Usually `--depth` and `--sound-speed` are missing and the receiver is not near the centre of the beacons: pass `--depth` first of all, then `--water-temp` and `--salinity`. Otherwise the signals are old (transmit more often), or the beacons do not surround the receiver |
 | `Ambiguous position` | Two separate places fit the ranges: pass `--depth` and `--sound-speed`, or add a beacon |
 | `Not cross-checked: a faulty anchor would go unnoticed` | Without one of the beacons the others give no position, as always with three: add a beacon |
 | `Weak cross-check: with one faulty anchor ...` | One faulty beacon could shift the position or depth by the stated distance: add a beacon, or pass `--depth` and `--sound-speed` |

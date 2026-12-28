@@ -184,7 +184,7 @@ pub struct PositionFix {
     pub warnings: Vec<String>,
 }
 
-fn check_range(name: &str, value: f64, min: f64, max: f64) -> Result<(), PositioningError> {
+pub(crate) fn check_range(name: &str, value: f64, min: f64, max: f64) -> Result<(), PositioningError> {
     // Written so that NaN fails the check
     if value >= min && value <= max {
         return Ok(());

@@ -28,8 +28,11 @@ command lines exit with code 2.
 |---|---|---|
 | `--depth <M>` | none | Current depth from the pressure sensor of the receiver |
 | `--depth-sigma <M>` | 0.5 | Standard deviation of `--depth` |
-| `--sound-speed <M/S>` | 1500 | Sound speed measured on site, 1400 to 1600 |
-| `--sound-speed-sigma <M/S>` | 2 with `--sound-speed`, else 20 | Standard deviation of the sound speed |
+| `--water-temp <C>` | none | Mean water temperature between the beacons and the receiver, 0 to 35 °C. Gives the sound speed; needs `--salinity` |
+| `--water-temp-sigma <C>` | 5 | Standard deviation of `--water-temp`. The default allows for layered water |
+| `--salinity <G/KG>` | none | 0 in fresh water, about 35 in the ocean, at most 45. Taken as known to 1 g/kg |
+| `--sound-speed <M/S>` | 1500 | Sound speed if known from a probe, 1400 to 1600. Not together with `--water-temp` |
+| `--sound-speed-sigma <M/S>` | 2 with `--sound-speed`, calculated with `--water-temp`, else 20 | Standard deviation of the sound speed. Replaces the calculated one |
 | `--anchor-sigma <M>` | 1 | Standard deviation of the anchor positions |
 | `--clock-sigma-ms <MS>` | 1 | Standard deviation of the offset between receiver and beacon clocks |
 | `--max-speed <M/S>` | 1 | Highest speed of the receiver, currents included |
@@ -45,11 +48,34 @@ The stated accuracy is only as good as these values. Do not state smaller errors
   the sound speed, so 1 ms of clock error is 1.5 m of range error. All beacons must share
   one time base, such as GPS time. The receiver has no GPS under water and its clock drifts. Synchronise it before each dive and
   set `--clock-sigma-ms` to the drift to be expected by the end of it.
-- **Use a pressure sensor (`--depth`) and a measured sound speed (`--sound-speed`).** With surface
+- **Use a pressure sensor (`--depth`). It matters more than the sound speed.** With surface
   buoys the depth is very sensitive to the sound speed: a wrong sound speed looks exactly like
   another depth. About 570 m from the buoys and 60 m deep, 10 m/s of error (0.7 %) shift the depth by
   more than 30 m. Unless a submerged beacon settles the depth, a receiver without a sensor
   reports `Depth: not determined` and prints the possible range.
+- **The sound speed is optional, and best calculated from the water temperature.** It need not be
+  measured. With a depth reading and at least four buoys, the ranges themselves show most of its error;
+  a better value mainly helps where the buoys surround the receiver badly. `--water-temp` and
+  `--salinity` give it by the formula of Medwin (1975), with an error that follows from
+  `--water-temp-sigma`. 1 °C is worth 3 to 4 m/s at 5 to 15 °C, 1 g/kg about 1.3 m/s. The program does
+  not fetch these values; pass them in:
+  ```bash
+  cargo run -p receiver -- json receiver/anchors.json 1723111199990 --depth 60.2 --water-temp 13 --salinity 35
+  ```
+  What counts is the **mean over the way of the sound**, and neither usual source gives that:
+  - *Satellite data* are for the surface. In summer the water below is colder. With 24 °C in the
+    upper 20 m and 14 °C below, the mean down to 60 m is 17 °C. The surface value is then 7 °C too
+    high and the sound speed about 18 m/s.
+  - *A thermometer on the receiver* gives the temperature at its own depth, usually the coldest of the way.
+
+  With both, pass their mean, and half their difference as `--water-temp-sigma` (at least 1). With one
+  of them, keep the default of 5, which allows for such a case. A profile from an ocean model or the
+  log of an earlier dive is better than either. Do not state a smaller error than you have: with the
+  24 °C above and `--water-temp-sigma 2`, the solver suspected the depth sensor and withheld the depth
+  or the position. The values are read once at the start and do not change during a run.
+
+  In the 1 km square below, with `--depth`, even the exact temperature improved the stated accuracy by
+  0.4 m at most. It matters more for layouts that do not surround the receiver.
 - **The depth reading counts as current, the signals may be older.** The receiver may have moved up or
   down since the signals arrived, so the older they are, the less the reading helps to place them. The
   reported depth is that of now.
@@ -71,7 +97,7 @@ The stated accuracy is only as good as these values. Do not state smaller errors
 
   The refusal reads `Position too uncertain to report: 14.7 m horizontally (95%), limit 10.0 m, ...`
   or, if two separate places fit, `Ambiguous position: solutions ... m apart horizontally fit the
-  ranges.` Pass `--depth`, `--sound-speed` or, best, both.
+  ranges.` Pass `--depth` first of all, and the temperature or sound speed if that is not enough.
 - **The stated accuracy assumes that no beacon is faulty.** A faulty one sends a wrong position or
   time, or its signal arrives late over a detour. The line `Horizontal accuracy if one anchor is
   faulty` states the radius that still holds if any **one** anchor is wrong by any amount. It comes with

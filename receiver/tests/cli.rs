@@ -87,6 +87,27 @@ fn json_finds_the_documented_position_of_the_sample() {
 }
 
 #[test]
+fn json_takes_temperature_and_salinity() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/anchors.json");
+    let time = RECEIVER_TIME_MS.to_string();
+    let run_at = |temperature| {
+        run(&["json", sample, &time, "--depth", "60.2", "--water-temp", temperature, "--salinity", "35"])
+    };
+    // The sample was made with 1500 m/s, which is sea water of 13 C
+    let text = stdout(&run_at("13"));
+    assert!((number_after(&text, "salinity: ") - 1500.0).abs() < 1.0, "{text}");
+    assert_finds_the_truth(&text);
+    // The temperature of the surface can be 7 C above the mean of layered water. With
+    // too small a default error, the depth sensor was suspected instead.
+    let text = stdout(&run_at("20"));
+    assert_finds_the_truth(&text);
+    assert!((number_after(&text, "Depth: ") - TRUTH.depth).abs() < 1.0, "{text}");
+    assert!(!text.contains("Disagrees"), "{text}");
+    assert_fails(&run_at("68"), "water_temp");
+    assert_fails(&run_at("-2"), "water_temp");
+}
+
+#[test]
 fn json_does_not_invent_a_depth() {
     // Submerged anchors in a plane: 60 m and 140 m fit equally well
     let output =

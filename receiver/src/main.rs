@@ -4,9 +4,10 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use nalgebra::Vector3;
 use serde::Deserialize;
-use shared_positioning::GeodeticPosition;
+use shared_positioning::{GeodeticPosition, PositioningError};
 
 use solver::{DepthReading, Observation, PositionFix, SolverConfig};
+use sound_speed::Water;
 
 pub mod accuracy_validation;
 pub mod performance_monitor;
@@ -20,6 +21,7 @@ pub mod virtual_receiver_demo;
 pub mod ipc_client;
 pub mod live;
 pub mod solver;
+pub mod sound_speed;
 pub mod tracking;
 
 // Fixed-point arithmetic support for microcontrollers without FPU
@@ -356,8 +358,9 @@ pub fn describe_fix(fix: &PositionFix) -> String {
 fn position_from_json(path: &str, receiver_time_ms: u64, options: &SolverOptions) -> Result<String, Error> {
     let json = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let data: AnchorsJson = serde_json::from_str(&json).map_err(|e| format!("cannot parse {path}: {e}"))?;
-    let fix = solver::solve(&observe(&data.anchors, receiver_time_ms), options.depth(), &options.config())?;
-    Ok(describe_fix(&fix))
+    let config = options.config()?;
+    let fix = solver::solve(&observe(&data.anchors, receiver_time_ms), options.depth(), &config)?;
+    Ok(options.describe_sound_speed(&config).unwrap_or_default() + &describe_fix(&fix))
 }
 
 // Demonstration function showing embedded-optimized data structures usage
@@ -465,11 +468,26 @@ pub struct SolverOptions {
     #[arg(long, default_value_t = 0.5, requires = "depth")]
     depth_sigma: f64,
     
-    /// Sound speed measured on site in m/s [default: 1500 with a large uncertainty]
+    /// Water temperature in degrees Celsius, averaged between the beacons and the
+    /// receiver. Gives the sound speed, together with --salinity
+    #[arg(long, requires = "salinity", conflicts_with = "sound_speed", allow_negative_numbers = true)]
+    water_temp: Option<f64>,
+    
+    /// Standard deviation of --water-temp in degrees. The default allows for layered
+    /// water, where the surface or the receiver can be far from the mean
+    #[arg(long, default_value_t = 5.0, requires = "water_temp", conflicts_with = "sound_speed_sigma")]
+    water_temp_sigma: f64,
+    
+    /// Salinity in g/kg: 0 in fresh water, about 35 in the ocean
+    #[arg(long, requires = "water_temp")]
+    salinity: Option<f64>,
+    
+    /// Sound speed in m/s, if known from a probe [default: 1500 with a large uncertainty]
     #[arg(long)]
     sound_speed: Option<f64>,
     
-    /// Standard deviation of the sound speed in m/s [default: 2 with --sound-speed, else 20]
+    /// Standard deviation of the sound speed in m/s [default: 2 with --sound-speed,
+    /// calculated with --water-temp, else 20]
     #[arg(long)]
     sound_speed_sigma: Option<f64>,
     
@@ -492,8 +510,17 @@ impl SolverOptions {
         self.depth.map(|depth_m| DepthReading { depth_m, sigma_m: self.depth_sigma })
     }
     
-    fn config(&self) -> SolverConfig {
+    fn config(&self) -> Result<SolverConfig, PositioningError> {
         let mut config = self.sound_speed.map_or_else(SolverConfig::default, SolverConfig::with_measured_sound_speed);
+        if let (Some(temperature_c), Some(salinity_g_per_kg)) = (self.water_temp, self.salinity) {
+            let water = Water {
+                temperature_c,
+                temperature_sigma_c: self.water_temp_sigma,
+                salinity_g_per_kg,
+                receiver_depth_m: self.depth,
+            };
+            (config.sound_speed_mps, config.sound_speed_sigma_mps) = water.sound_speed()?;
+        }
         if let Some(sigma) = self.sound_speed_sigma {
             config.sound_speed_sigma_mps = sigma;
         }
@@ -504,7 +531,16 @@ impl SolverOptions {
             config.clock_sigma_s = sigma / 1000.0;
         }
         config.max_receiver_speed_mps = self.max_speed;
-        config
+        Ok(config)
+    }
+    
+    /// The sound speed that `config` contains, if it was calculated.
+    fn describe_sound_speed(&self, config: &SolverConfig) -> Option<String> {
+        self.water_temp?;
+        Some(format!(
+            "Sound speed from temperature and salinity: {:.1} m/s, standard deviation {:.1} m/s\n",
+            config.sound_speed_mps, config.sound_speed_sigma_mps
+        ))
     }
 }
 
@@ -818,8 +854,11 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 max_age: Duration::from_secs(max_age),
                 sim_position,
                 depth: solver.depth(),
-                config: solver.config(),
+                config: solver.config()?,
             };
+            if let Some(text) = solver.describe_sound_speed(&options.config) {
+                print!("{text}");
+            }
             live::run(options).await?;
         }
         
@@ -985,11 +1024,11 @@ mod tests {
     #[test]
     fn solver_options_reach_the_solver() {
         let options = json_options(&[]);
-        assert_eq!(options.config(), SolverConfig::default());
+        assert_eq!(options.config().unwrap(), SolverConfig::default());
         assert_eq!(options.depth(), None);
         
         let options = json_options(&["--depth", "12.5", "--sound-speed", "1480"]);
-        assert_eq!(options.config(), SolverConfig::with_measured_sound_speed(1480.0));
+        assert_eq!(options.config().unwrap(), SolverConfig::with_measured_sound_speed(1480.0));
         assert_eq!(options.depth(), Some(DepthReading { depth_m: 12.5, sigma_m: 0.5 }));
         
         let options = json_options(&[
@@ -999,10 +1038,40 @@ mod tests {
         let expected = SolverConfig {
             sound_speed_sigma_mps: 5.0, anchor_sigma_m: 3.0, clock_sigma_s: 0.007, ..SolverConfig::default()
         };
-        assert_eq!(options.config(), expected);
+        assert_eq!(options.config().unwrap(), expected);
         
         let expected = SolverConfig { max_receiver_speed_mps: 2.0, ..SolverConfig::default() };
-        assert_eq!(json_options(&["--max-speed", "2"]).config(), expected);
+        assert_eq!(json_options(&["--max-speed", "2"]).config().unwrap(), expected);
+    }
+
+    #[test]
+    fn temperature_and_salinity_give_the_sound_speed() {
+        let config = |arguments: &[&str]| json_options(arguments).config().unwrap();
+        // Tropical sea water, cold fresh water: values of Mackenzie and of pure water tables
+        let warm = config(&["--water-temp", "25", "--salinity", "35"]);
+        assert!((warm.sound_speed_mps - 1534.4).abs() < 1.0, "{warm:?}");
+        assert!((5.0..15.0).contains(&warm.sound_speed_sigma_mps), "{warm:?}");
+        let lake = config(&["--water-temp", "10", "--salinity", "0"]);
+        assert!((lake.sound_speed_mps - 1447.3).abs() < 1.0, "{lake:?}");
+        
+        // Both ways to state the error
+        let precise = config(&["--water-temp", "25", "--salinity", "35", "--water-temp-sigma", "0.5"]);
+        assert!(precise.sound_speed_sigma_mps < 3.0, "{precise:?}");
+        let stated = config(&["--water-temp", "25", "--salinity", "35", "--sound-speed-sigma", "9"]);
+        assert_eq!(stated.sound_speed_sigma_mps, 9.0);
+        // The pressure raises the speed by 0.8 m/s for a receiver at 100 m
+        let deep = config(&["--water-temp", "25", "--salinity", "35", "--depth", "100"]);
+        assert!((deep.sound_speed_mps - warm.sound_speed_mps - 0.8).abs() < 1e-9, "{deep:?}");
+        
+        for bad in [
+            &["--water-temp", "25"][..],
+            &["--salinity", "35"],
+            &["--water-temp-sigma", "1"],
+            &["--water-temp", "25", "--salinity", "35", "--sound-speed", "1500"],
+            &["--water-temp", "25", "--salinity", "35", "--water-temp-sigma", "1", "--sound-speed-sigma", "4"],
+        ] {
+            assert!(Cli::try_parse_from(["receiver", "json", "f", "1"].iter().chain(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1038,7 +1107,7 @@ mod tests {
         // Shortly before the next signals the position must still be usable
         let mut observations = observe(&sample_anchors().unwrap(), SAMPLE_TIME_MS);
         observations.iter_mut().for_each(|o| o.age_s = interval_s as f64 + 0.5);
-        solver::solve(&observations, None, &solver.config()).unwrap();
+        solver::solve(&observations, None, &solver.config().unwrap()).unwrap();
     }
 
     #[test]

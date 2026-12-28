@@ -59,7 +59,7 @@ rejects the ranges as inconsistent and exits with code 1.
 | `--max-age <S>` | 7 | Ignore beacons last heard longer ago. Must exceed the transmission interval of the beacons (5 s by default in the emulator). A high value costs accuracy, see `--max-speed` |
 | `--host`, `--port` | 127.0.0.1, 8765 | Address of the emulator |
 
-The measurement options `--depth`, `--depth-sigma`, `--sound-speed`, `--sound-speed-sigma`,
+The measurement options `--depth`, `--depth-sigma`, `--water-temp`, `--water-temp-sigma`, `--salinity`, `--sound-speed`, `--sound-speed-sigma`,
 `--anchor-sigma`, `--clock-sigma-ms` and `--max-speed` are shared with the `json` command, see
 [Receiver Configuration](configuration/receiver-configuration.md#measurement-options). Read
 [what the accuracy depends on](configuration/receiver-configuration.md#what-the-accuracy-depends-on)

@@ -84,6 +84,15 @@ async fn surface_buoys_and_a_pressure_sensor_give_the_position() {
     }
 }
 
+/// The emulator uses 1500 m/s, which is sea water of 13 C.
+#[tokio::test(flavor = "multi_thread")]
+async fn water_temperature_replaces_the_sound_speed() {
+    let arguments = ["--sim-position", SIM_POSITION, "--depth", "60.3", "--water-temp", "13", "--salinity", "35"];
+    let output = receive(&SURFACE, BeaconMessageVersion::V4, &arguments).await;
+    assert_positions_are_right(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Sound speed from temperature and salinity: 1500"), "{output:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn surface_buoys_alone_do_not_give_a_depth() {
     let output = receive(&SURFACE, BeaconMessageVersion::V4, &["--sim-position", SIM_POSITION]).await;

@@ -1,8 +1,8 @@
 # CLAUDE.md
 
-@AGENT.md
+@AGENTS.md
 
-Shared guidance belongs in `AGENT.md`. Add only Claude Code-specific notes below.
+Shared guidance belongs in `AGENTS.md`. Add only Claude Code-specific notes below.
 
 ## Claude Code
 

@@ -1,4 +1,4 @@
-# AGENT.md
+# AGENTS.md
 
 Guidance for coding agents working in this repository. This is the single source
 of truth; `CLAUDE.md` imports it. Edit shared guidance here, not there.

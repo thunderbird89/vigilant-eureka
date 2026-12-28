@@ -7,7 +7,11 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct RawMessage {
     pub data: Vec<u8>,
-    pub timestamp_received: u64,
+    /// Arrival time at the receiver, Unix **microseconds**.
+    ///
+    /// Range is `(arrival - transmission) * sound speed`, so this has to be the
+    /// moment the signal arrived, not when it was read or processed.
+    pub received_at_us: u64,
     pub transceiver_id: u8,
     pub signal_strength: Option<u8>,
 }
@@ -15,13 +19,60 @@ pub struct RawMessage {
 /// Parsed anchor message with validation
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnchorMessage {
+    /// Short ID. For V3 and V4 it is derived from the UUID and may collide;
+    /// use [`AnchorMessage::source_id`] to tell beacons apart.
     pub anchor_id: u16,
+    /// Full beacon identity, carried by V3 and V4 only.
+    pub beacon_uuid: Option<Uuid>,
+    /// Transmission time, Unix milliseconds.
     pub timestamp_ms: u64,
+    /// Transmission time, Unix microseconds, at the resolution the format carries.
+    pub timestamp_us: u64,
     pub position: GeodeticPosition,
     pub signal_quality: u8,
     pub message_sequence: u16,
     pub message_version: u8,
     pub checksum: u16,
+}
+
+impl AnchorMessage {
+    /// Identity that is unique per beacon: the UUID if the format carries one.
+    pub fn source_id(&self) -> String {
+        match self.beacon_uuid {
+            Some(uuid) => uuid.to_string(),
+            None => self.anchor_id.to_string(),
+        }
+    }
+
+    /// Step size of the transmission timestamp in microseconds. Timestamps are
+    /// truncated, so the true time is up to this much later than stated.
+    pub fn timestamp_resolution_us(&self) -> u64 {
+        match self.message_version {
+            2 => 1_000_000,
+            4 => 1,
+            _ => 1_000,
+        }
+    }
+}
+
+/// Derive the short anchor ID of a beacon from its UUID.
+///
+/// Uses the first two bytes, or the first non-zero pair if those are zero,
+/// because 0 is reserved as invalid. Returns 0 only for the nil UUID.
+pub fn anchor_id_from_uuid(uuid: &Uuid) -> u16 {
+    uuid.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .find(|id| *id != 0)
+        .unwrap_or(0)
+}
+
+/// Current Unix time in microseconds; 0 if the clock is set before 1970.
+pub fn unix_time_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_micros() as u64)
+        .unwrap_or(0)
 }
 
 /// Geodetic position with validation
@@ -38,6 +89,7 @@ pub enum MessageVersion {
     V1 = 1,
     V2 = 2,
     V3 = 3, // New version with UUID support for beacons
+    V4 = 4, // V3 with a microsecond transmission timestamp
 }
 
 /// Message parsing errors with detailed context
@@ -142,7 +194,12 @@ impl MessageParser {
     /// Create a new message parser with default configuration
     pub fn new() -> Self {
         Self {
-            supported_versions: vec![MessageVersion::V1, MessageVersion::V2, MessageVersion::V3],
+            supported_versions: vec![
+                MessageVersion::V1,
+                MessageVersion::V2,
+                MessageVersion::V3,
+                MessageVersion::V4,
+            ],
             max_timestamp_age_ms: 60000, // 60 seconds
             valid_anchor_id_ranges: vec![(1, 65535)], // All valid u16 except 0
             position_bounds: PositionBounds::default(),
@@ -191,6 +248,7 @@ impl MessageParser {
             1 => MessageVersion::V1,
             2 => MessageVersion::V2,
             3 => MessageVersion::V3,
+            4 => MessageVersion::V4,
             _ => {
                 self.record_error("InvalidVersion");
                 return Err(MessageParseError::InvalidVersion { version });
@@ -206,7 +264,7 @@ impl MessageParser {
         let anchor_message = match message_version {
             MessageVersion::V1 => self.parse_v1_message(&raw_message.data)?,
             MessageVersion::V2 => self.parse_v2_message(&raw_message.data)?,
-            MessageVersion::V3 => self.parse_v3_message(&raw_message.data)?,
+            MessageVersion::V3 | MessageVersion::V4 => self.parse_uuid_message(&raw_message.data)?,
         };
 
         // Validate parsed message
@@ -286,7 +344,9 @@ impl MessageParser {
 
         Ok(AnchorMessage {
             anchor_id,
+            beacon_uuid: None,
             timestamp_ms,
+            timestamp_us: timestamp_ms.saturating_mul(1000),
             position: GeodeticPosition {
                 latitude,
                 longitude,
@@ -318,7 +378,7 @@ impl MessageParser {
         let anchor_id = u16::from_le_bytes([data[offset], data[offset + 1]]);
         offset += 2;
 
-        // Parse relative timestamp (4 bytes, little-endian) - milliseconds since epoch start
+        // Parse relative timestamp (4 bytes, little-endian) - seconds since epoch start
         let relative_timestamp = u32::from_le_bytes([
             data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
         ]);
@@ -374,7 +434,9 @@ impl MessageParser {
 
         Ok(AnchorMessage {
             anchor_id,
+            beacon_uuid: None,
             timestamp_ms,
+            timestamp_us: timestamp_ms.saturating_mul(1000),
             position: GeodeticPosition {
                 latitude,
                 longitude,
@@ -387,15 +449,18 @@ impl MessageParser {
         })
     }
 
-    /// Parse Version 3 message format (with UUID support for beacons)
+    /// Parse Version 3 and 4 message formats (with UUID support for beacons)
+    ///
+    /// Both have the same layout. The timestamp is in milliseconds in V3 and in
+    /// microseconds in V4.
     /// Format: [version:1][beacon_uuid:16][timestamp:8][lat:8][lon:8][depth:4][quality:1][seq:2][checksum:2]
-    fn parse_v3_message(&mut self, data: &[u8]) -> Result<AnchorMessage, MessageParseError> {
-        const V3_MESSAGE_LENGTH: usize = 50;
+    fn parse_uuid_message(&mut self, data: &[u8]) -> Result<AnchorMessage, MessageParseError> {
+        const UUID_MESSAGE_LENGTH: usize = 50;
         
-        if data.len() != V3_MESSAGE_LENGTH {
+        if data.len() != UUID_MESSAGE_LENGTH {
             self.record_error("InvalidLength");
             return Err(MessageParseError::InvalidLength {
-                expected: V3_MESSAGE_LENGTH,
+                expected: UUID_MESSAGE_LENGTH,
                 actual: data.len(),
             });
         }
@@ -405,14 +470,14 @@ impl MessageParser {
         // Parse beacon UUID (16 bytes)
         let mut uuid_bytes = [0u8; 16];
         uuid_bytes.copy_from_slice(&data[offset..offset + 16]);
-        let _beacon_uuid = Uuid::from_bytes(uuid_bytes);
+        let beacon_uuid = Uuid::from_bytes(uuid_bytes);
         offset += 16;
 
-        // For compatibility, use a hash of the UUID as anchor_id
-        let anchor_id = (uuid_bytes[0] as u16) << 8 | (uuid_bytes[1] as u16);
+        // Short ID for compatibility with V1 and V2
+        let anchor_id = anchor_id_from_uuid(&beacon_uuid);
 
         // Parse timestamp (8 bytes, little-endian)
-        let timestamp_ms = u64::from_le_bytes([
+        let raw_timestamp = u64::from_le_bytes([
             data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
             data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7],
         ]);
@@ -460,9 +525,18 @@ impl MessageParser {
             });
         }
 
+        // The checksum is valid, but an absurd V3 timestamp must not overflow.
+        let (timestamp_ms, timestamp_us) = if data[0] == 4 {
+            (raw_timestamp / 1000, raw_timestamp)
+        } else {
+            (raw_timestamp, raw_timestamp.saturating_mul(1000))
+        };
+
         Ok(AnchorMessage {
             anchor_id,
+            beacon_uuid: Some(beacon_uuid),
             timestamp_ms,
+            timestamp_us,
             position: GeodeticPosition {
                 latitude,
                 longitude,
@@ -470,7 +544,7 @@ impl MessageParser {
             },
             signal_quality,
             message_sequence,
-            message_version: 3,
+            message_version: data[0],
             checksum,
         })
     }
@@ -492,7 +566,7 @@ impl MessageParser {
             .unwrap()
             .as_millis() as u64;
         
-        if message.timestamp_ms > current_time + 1000 {
+        if message.timestamp_ms > current_time.saturating_add(1000) {
             // Allow 1 second in future for clock skew
             self.stats.validation_failures += 1;
             self.record_error("InvalidTimestamp");
@@ -655,6 +729,22 @@ impl MessageBuilder {
         signal_quality: u8,
         sequence: u16,
     ) -> Result<Vec<u8>, MessageParseError> {
+        self.build_v1_message_at(beacon_id, position, signal_quality, sequence, unix_time_us())
+    }
+
+    /// Build a V1 message that states `transmit_time_us` (Unix microseconds)
+    /// as its transmission time, truncated to the resolution of the format.
+    pub fn build_v1_message_at(
+        &self,
+        beacon_id: u16,
+        position: GeodeticPosition,
+        signal_quality: u8,
+        sequence: u16,
+        transmit_time_us: u64,
+    ) -> Result<Vec<u8>, MessageParseError> {
+        Self::check_id(beacon_id)?;
+        Self::check_position(&position, Self::MAX_DEPTH_M)?;
+
         let mut data = Vec::new();
         
         // Version
@@ -664,10 +754,7 @@ impl MessageBuilder {
         data.extend_from_slice(&beacon_id.to_le_bytes());
         
         // Timestamp (8 bytes, little-endian)
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let timestamp = transmit_time_us / 1000;
         data.extend_from_slice(&timestamp.to_le_bytes());
         
         // Position (latitude: 8 bytes, longitude: 8 bytes, depth: 4 bytes)
@@ -696,6 +783,22 @@ impl MessageBuilder {
         signal_quality: u8,
         sequence: u16,
     ) -> Result<Vec<u8>, MessageParseError> {
+        self.build_v2_message_at(beacon_id, position, signal_quality, sequence, unix_time_us())
+    }
+
+    /// Build a V2 message that states `transmit_time_us` (Unix microseconds)
+    /// as its transmission time, truncated to the resolution of the format.
+    pub fn build_v2_message_at(
+        &self,
+        beacon_id: u16,
+        position: GeodeticPosition,
+        signal_quality: u8,
+        sequence: u16,
+        transmit_time_us: u64,
+    ) -> Result<Vec<u8>, MessageParseError> {
+        Self::check_id(beacon_id)?;
+        Self::check_position(&position, Self::V2_MAX_DEPTH_M)?;
+
         let mut data = Vec::new();
         
         // Version
@@ -705,18 +808,17 @@ impl MessageBuilder {
         data.extend_from_slice(&beacon_id.to_le_bytes());
         
         // Relative timestamp (4 bytes, little-endian)
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as u32;
-        let base_epoch = 1704067200u32; // 2024-01-01 in seconds
-        let relative_timestamp = timestamp.saturating_sub(base_epoch);
+        let base_epoch = 1704067200u64; // 2024-01-01 in seconds
+        let relative_timestamp = (transmit_time_us / 1_000_000)
+            .checked_sub(base_epoch)
+            .and_then(|seconds| u32::try_from(seconds).ok())
+            .ok_or(MessageParseError::InvalidTimestamp { timestamp: transmit_time_us / 1000 })?;
         data.extend_from_slice(&relative_timestamp.to_le_bytes());
         
         // Position (scaled for compactness)
-        let lat_scaled = (position.latitude * 1_000_000.0) as i32;
-        let lon_scaled = (position.longitude * 1_000_000.0) as i32;
-        let depth_mm = (position.depth * 1000.0) as u16;
+        let lat_scaled = (position.latitude * 1_000_000.0).round() as i32;
+        let lon_scaled = (position.longitude * 1_000_000.0).round() as i32;
+        let depth_mm = (position.depth * 1000.0).round() as u16;
         
         data.extend_from_slice(&lat_scaled.to_le_bytes());
         data.extend_from_slice(&lon_scaled.to_le_bytes());
@@ -746,6 +848,22 @@ impl MessageBuilder {
         signal_quality: u8,
         sequence: u16,
     ) -> Result<Vec<u8>, MessageParseError> {
+        self.build_v3_message_at(beacon_uuid, position, signal_quality, sequence, unix_time_us())
+    }
+
+    /// Build a V3 message that states `transmit_time_us` (Unix microseconds)
+    /// as its transmission time, truncated to the resolution of the format.
+    pub fn build_v3_message_at(
+        &self,
+        beacon_uuid: Uuid,
+        position: GeodeticPosition,
+        signal_quality: u8,
+        sequence: u16,
+        transmit_time_us: u64,
+    ) -> Result<Vec<u8>, MessageParseError> {
+        Self::check_uuid(&beacon_uuid)?;
+        Self::check_position(&position, Self::MAX_DEPTH_M)?;
+
         let mut data = Vec::new();
         
         // Version
@@ -755,10 +873,7 @@ impl MessageBuilder {
         data.extend_from_slice(beacon_uuid.as_bytes());
         
         // Timestamp (8 bytes, little-endian)
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let timestamp = transmit_time_us / 1000;
         data.extend_from_slice(&timestamp.to_le_bytes());
         
         // Position (latitude: 8 bytes, longitude: 8 bytes, depth: 4 bytes)
@@ -779,6 +894,68 @@ impl MessageBuilder {
         Ok(data)
     }
 
+    /// Build V4 message format: the V3 layout with a microsecond timestamp.
+    ///
+    /// Prefer this format for positioning. The 1 ms step of V1 and V3 alone is
+    /// worth 1.5 m of range. `transmit_time_us` is the Unix time in microseconds
+    /// at which the signal leaves the transducer.
+    pub fn build_v4_message(
+        &self,
+        beacon_uuid: Uuid,
+        position: GeodeticPosition,
+        signal_quality: u8,
+        sequence: u16,
+        transmit_time_us: u64,
+    ) -> Result<Vec<u8>, MessageParseError> {
+        Self::check_uuid(&beacon_uuid)?;
+        Self::check_position(&position, Self::MAX_DEPTH_M)?;
+
+        let mut data = Vec::with_capacity(50);
+        data.push(4u8);
+        data.extend_from_slice(beacon_uuid.as_bytes());
+        data.extend_from_slice(&transmit_time_us.to_le_bytes());
+        data.extend_from_slice(&position.latitude.to_le_bytes());
+        data.extend_from_slice(&position.longitude.to_le_bytes());
+        data.extend_from_slice(&(position.depth as f32).to_le_bytes());
+        data.push(signal_quality);
+        data.extend_from_slice(&sequence.to_le_bytes());
+        let checksum = self.checksum_calculator.calculate_checksum(&data);
+        data.extend_from_slice(&checksum.to_le_bytes());
+        Ok(data)
+    }
+
+    /// Depth of the deepest ocean, the limit the parser applies too.
+    const MAX_DEPTH_M: f64 = 11000.0;
+    /// V2 stores depth as unsigned 16-bit millimetres.
+    const V2_MAX_DEPTH_M: f64 = 65.535;
+
+    fn check_id(beacon_id: u16) -> Result<(), MessageParseError> {
+        if beacon_id == 0 {
+            return Err(MessageParseError::InvalidAnchorId { id: 0 });
+        }
+        Ok(())
+    }
+
+    fn check_uuid(beacon_uuid: &Uuid) -> Result<(), MessageParseError> {
+        Self::check_id(anchor_id_from_uuid(beacon_uuid))
+    }
+
+    /// Refuse a position the format cannot carry, rather than transmit a wrong one.
+    fn check_position(position: &GeodeticPosition, max_depth: f64) -> Result<(), MessageParseError> {
+        let checks = [
+            ("latitude", position.latitude, -90.0, 90.0),
+            ("longitude", position.longitude, -180.0, 180.0),
+            ("depth", position.depth, 0.0, max_depth),
+        ];
+        for (field, value, min, max) in checks {
+            // Written so that NaN fails the check
+            if !(value >= min && value <= max) {
+                return Err(MessageParseError::InvalidPosition { field: field.to_string(), value });
+            }
+        }
+        Ok(())
+    }
+
     /// Build V1 message format with UUID (converts UUID to u16 for compatibility)
     pub fn build_v1_message_with_uuid(
         &self,
@@ -787,8 +964,8 @@ impl MessageBuilder {
         signal_quality: u8,
         sequence: u16,
     ) -> Result<Vec<u8>, MessageParseError> {
-        // Convert UUID to u16 for V1 compatibility (use first 2 bytes)
-        let beacon_id = (beacon_uuid.as_bytes()[0] as u16) << 8 | (beacon_uuid.as_bytes()[1] as u16);
+        // Convert UUID to u16 for V1 compatibility (see anchor_id_from_uuid)
+        let beacon_id = anchor_id_from_uuid(&beacon_uuid);
         self.build_v1_message(beacon_id, position, signal_quality, sequence)
     }
 
@@ -800,8 +977,8 @@ impl MessageBuilder {
         signal_quality: u8,
         sequence: u16,
     ) -> Result<Vec<u8>, MessageParseError> {
-        // Convert UUID to u16 for V2 compatibility (use first 2 bytes)
-        let beacon_id = (beacon_uuid.as_bytes()[0] as u16) << 8 | (beacon_uuid.as_bytes()[1] as u16);
+        // Convert UUID to u16 for V2 compatibility (see anchor_id_from_uuid)
+        let beacon_id = anchor_id_from_uuid(&beacon_uuid);
         self.build_v2_message(beacon_id, position, signal_quality, sequence)
     }
 
@@ -818,7 +995,7 @@ impl MessageBuilder {
         let expected_length = match version {
             1 => 36,
             2 => 23,
-            3 => 50,
+            3 | 4 => 50,
             _ => return Err(MessageParseError::InvalidVersion { version }),
         };
 
@@ -855,6 +1032,145 @@ impl Default for MessageBuilder {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    fn raw(data: Vec<u8>) -> RawMessage {
+        RawMessage { data, received_at_us: unix_time_us(), transceiver_id: 1, signal_strength: None }
+    }
+
+    /// Build a message in any format, transmitted at `time_us`.
+    fn build(version: u8, uuid: Uuid, position: GeodeticPosition, time_us: u64) -> Result<Vec<u8>, MessageParseError> {
+        let builder = MessageBuilder::new();
+        let id = anchor_id_from_uuid(&uuid);
+        match version {
+            1 => builder.build_v1_message_at(id, position, 200, 7, time_us),
+            2 => builder.build_v2_message_at(id, position, 200, 7, time_us),
+            3 => builder.build_v3_message_at(uuid, position, 200, 7, time_us),
+            _ => builder.build_v4_message(uuid, position, 200, 7, time_us),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn build_then_parse_returns_the_message(
+            version in 1u8..=4, id in 1u128.., age_us in 0u64..50_000_000,
+            latitude in -90.0f64..=90.0, longitude in -180.0f64..=180.0, depth in 0.0f64..65.5,
+        ) {
+            let uuid = Uuid::from_u128(id);
+            let sent_us = unix_time_us() - age_us;
+            let position = GeodeticPosition { latitude, longitude, depth };
+            let parsed = MessageParser::new()
+                .parse_message(&raw(build(version, uuid, position, sent_us).unwrap()))
+                .unwrap();
+
+            // V2 stores micro-degrees and millimetres, the others f64 and f32
+            let (degrees, metres) = if version == 2 { (0.51e-6, 0.51e-3) } else { (0.0, 1e-5) };
+            prop_assert!((parsed.position.latitude - latitude).abs() <= degrees);
+            prop_assert!((parsed.position.longitude - longitude).abs() <= degrees);
+            prop_assert!((parsed.position.depth - depth).abs() <= metres);
+
+            prop_assert_eq!(parsed.message_version, version);
+            prop_assert_eq!(parsed.signal_quality, 200);
+            prop_assert_eq!(parsed.message_sequence, 7);
+            prop_assert_eq!(parsed.anchor_id, anchor_id_from_uuid(&uuid));
+            prop_assert_eq!(parsed.beacon_uuid, (version >= 3).then_some(uuid));
+
+            // Truncated to the stated resolution, never rounded up
+            let lost_us = sent_us - parsed.timestamp_us;
+            prop_assert!(lost_us < parsed.timestamp_resolution_us(), "lost {} us", lost_us);
+            prop_assert_eq!(parsed.timestamp_ms, parsed.timestamp_us / 1000);
+        }
+
+        #[test]
+        fn corrupting_any_byte_is_detected(version in 1u8..=4, index in 0usize..50, flip in 1u8..) {
+            let position = GeodeticPosition { latitude: 10.0, longitude: 20.0, depth: 5.0 };
+            let mut data = build(version, Uuid::from_u128(1 << 100), position, unix_time_us()).unwrap();
+            let index = index % data.len();
+            data[index] ^= flip;
+            prop_assert!(MessageBuilder::new().validate_message_data(&data).is_err());
+            prop_assert!(MessageParser::new().parse_message(&raw(data)).is_err());
+        }
+
+        #[test]
+        fn arbitrary_bytes_never_panic(
+            version in 0u8..6, length in prop::sample::select(vec![0usize, 3, 22, 23, 36, 50]),
+            mut data in prop::collection::vec(any::<u8>(), 50), fix_checksum: bool,
+        ) {
+            data.truncate(length);
+            if let Some(first) = data.first_mut() {
+                *first = version;
+            }
+            let body = length.saturating_sub(2);
+            if fix_checksum && length > 2 {
+                let checksum = MessageBuilder::new().calculate_checksum(&data[..body]);
+                data[body..].copy_from_slice(&checksum.to_le_bytes());
+            }
+            // Garbage with a valid checksum still has to pass every field check
+            if let Ok(parsed) = MessageParser::new().parse_message(&raw(data)) {
+                prop_assert!(parsed.position.depth >= 0.0);
+            }
+        }
+    }
+
+    // Regression: V2 used to transmit any depth below 65.535 m as 65.535 m, and
+    // a negative depth as 0.
+    #[test]
+    fn builders_refuse_positions_the_format_cannot_carry() {
+        let good = GeodeticPosition { latitude: 1.0, longitude: 2.0, depth: 3.0 };
+        for version in 1..=4 {
+            for (field, value, position) in [
+                ("depth", -0.1, GeodeticPosition { depth: -0.1, ..good }),
+                ("depth", 11000.1, GeodeticPosition { depth: 11000.1, ..good }),
+                ("latitude", 90.1, GeodeticPosition { latitude: 90.1, ..good }),
+                ("longitude", -180.1, GeodeticPosition { longitude: -180.1, ..good }),
+            ] {
+                assert_eq!(
+                    build(version, Uuid::from_u128(1), position, unix_time_us()),
+                    Err(MessageParseError::InvalidPosition { field: field.to_string(), value }),
+                    "V{version}"
+                );
+            }
+            let nan = GeodeticPosition { depth: f64::NAN, ..good };
+            assert!(matches!(
+                build(version, Uuid::from_u128(1), nan, unix_time_us()),
+                Err(MessageParseError::InvalidPosition { .. })
+            ));
+            assert_eq!(
+                build(version, Uuid::nil(), good, unix_time_us()),
+                Err(MessageParseError::InvalidAnchorId { id: 0 })
+            );
+        }
+        let deep = GeodeticPosition { depth: 100.0, ..good };
+        assert!(matches!(
+            build(2, Uuid::from_u128(1), deep, unix_time_us()),
+            Err(MessageParseError::InvalidPosition { value, .. }) if value == 100.0
+        ));
+        // V2 counts seconds from 2024-01-01 and cannot state an earlier time
+        assert_eq!(
+            build(2, Uuid::from_u128(1), good, 1_000_000),
+            Err(MessageParseError::InvalidTimestamp { timestamp: 1000 })
+        );
+    }
+
+    // Regression: a UUID that starts with two zero bytes gave the reserved ID 0,
+    // so every message from that beacon was dropped.
+    #[test]
+    fn uuid_with_zero_prefix_has_a_usable_identity() {
+        let position = GeodeticPosition { latitude: 1.0, longitude: 2.0, depth: 3.0 };
+        let (a, b) = (Uuid::from_u128(0x1234), Uuid::from_u128(0x1_1234));
+        let mut parser = MessageParser::new();
+        let mut parse = |uuid| parser.parse_message(&raw(build(4, uuid, position, unix_time_us()).unwrap())).unwrap();
+        let (parsed_a, parsed_b) = (parse(a), parse(b));
+        assert_eq!(parsed_a.anchor_id, 0x1234);
+        // Short IDs may collide, source IDs may not
+        assert_ne!(parsed_a.source_id(), parsed_b.source_id());
+        assert_eq!(parsed_a.source_id(), a.to_string());
+        let v1 = MessageParser::new()
+            .parse_message(&raw(build(1, a, position, unix_time_us()).unwrap()))
+            .unwrap();
+        assert_eq!(v1.source_id(), 0x1234.to_string());
+    }
+
     #[test]
     fn test_message_builder_v1() {
         let builder = MessageBuilder::new();
@@ -873,7 +1189,7 @@ mod tests {
         let mut parser = MessageParser::new();
         let raw_message = RawMessage {
             data: message_data,
-            timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+            received_at_us: unix_time_us(),
             transceiver_id: 1,
             signal_strength: Some(200),
         };
@@ -903,7 +1219,7 @@ mod tests {
         let mut parser = MessageParser::new();
         let raw_message = RawMessage {
             data: message_data,
-            timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+            received_at_us: unix_time_us(),
             transceiver_id: 1,
             signal_strength: Some(200),
         };
@@ -939,7 +1255,7 @@ mod tests {
         let mut parser = MessageParser::new();
         let raw_message = RawMessage {
             data: message_data,
-            timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+            received_at_us: unix_time_us(),
             transceiver_id: 1,
             signal_strength: Some(200),
         };
@@ -1014,7 +1330,11 @@ mod tests {
         
         // Should handle extreme but valid positions
         assert!(builder.build_v1_message(1, extreme_position, 255, 65535).is_ok());
-        assert!(builder.build_v2_message(1, extreme_position, 255, 65535).is_ok());
+        // V2 stores depth in 16-bit millimetres: refuse 10 km, do not transmit 65.535 m
+        assert_eq!(
+            builder.build_v2_message(1, extreme_position, 255, 65535),
+            Err(MessageParseError::InvalidPosition { field: "depth".to_string(), value: 10000.0 })
+        );
         assert!(builder.build_v3_message(Uuid::new_v4(), extreme_position, 255, 65535).is_ok());
         
         // Test minimum values
@@ -1045,25 +1365,25 @@ mod tests {
         let v2_data = builder.build_v2_message(123, position, 200, 456).unwrap();
         let v3_data = builder.build_v3_message(Uuid::new_v4(), position, 200, 456).unwrap();
         
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let timestamp = unix_time_us();
         
         let v1_raw = RawMessage {
             data: v1_data,
-            timestamp_received: timestamp,
+            received_at_us: timestamp,
             transceiver_id: 1,
             signal_strength: Some(200),
         };
         
         let v2_raw = RawMessage {
             data: v2_data,
-            timestamp_received: timestamp,
+            received_at_us: timestamp,
             transceiver_id: 1,
             signal_strength: Some(200),
         };
         
         let v3_raw = RawMessage {
             data: v3_data,
-            timestamp_received: timestamp,
+            received_at_us: timestamp,
             transceiver_id: 1,
             signal_strength: Some(200),
         };
@@ -1090,7 +1410,7 @@ mod tests {
         
         let raw_message = RawMessage {
             data: message_data,
-            timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+            received_at_us: unix_time_us(),
             transceiver_id: 1,
             signal_strength: Some(200),
         };
@@ -1146,7 +1466,7 @@ mod tests {
             // Parse and verify round-trip consistency
             let raw_message = RawMessage {
                 data: message_data.clone(),
-                timestamp_received: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+                received_at_us: unix_time_us(),
                 transceiver_id: 1,
                 signal_strength: Some(200),
             };
@@ -1220,18 +1540,18 @@ mod tests {
         
         // Parse both messages
         let mut parser = MessageParser::new();
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let timestamp = unix_time_us();
         
         let v1_raw = RawMessage {
             data: v1_message,
-            timestamp_received: timestamp,
+            received_at_us: timestamp,
             transceiver_id: 1,
             signal_strength: Some(200),
         };
         
         let v2_raw = RawMessage {
             data: v2_message,
-            timestamp_received: timestamp,
+            received_at_us: timestamp,
             transceiver_id: 1,
             signal_strength: Some(200),
         };

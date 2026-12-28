@@ -22,6 +22,7 @@ pub mod coordinate_system_demo;
 pub mod virtual_transceiver;
 pub mod virtual_receiver_demo;
 pub mod ipc_client;
+pub mod solver;
 
 const SPEED_OF_SOUND_WATER: f64 = 1500.0; // m/s
 

@@ -54,6 +54,7 @@ pub enum MessageVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 /// Transmission priority levels
@@ -647,14 +648,15 @@ where
         
         // Select format based on signal quality and underwater conditions
         let format = if signal_quality < self.config.signal_quality_threshold {
-            // Poor signal quality - use compact format
-            MessageVersion::V2
+            // Poor signal quality - use the shortest format that can still be
+            // ranged on. V2 is shorter, but its timestamp has a 1 s step.
+            MessageVersion::V1
         } else if self.underwater_conditions.acoustic_noise_db.unwrap_or(60.0) > 80.0 {
             // High noise - use robust format
             MessageVersion::V1
         } else {
-            // Good conditions - use advanced format with UUID
-            MessageVersion::V3
+            // Good conditions - use the format with UUID and microsecond timestamp
+            MessageVersion::V4
         };
         
         self.statistics.record_format_adaptation();
@@ -897,6 +899,15 @@ where
                     transmission.position,
                     transmission.signal_quality,
                     transmission.sequence_number,
+                )
+            }
+            MessageVersion::V4 => {
+                self.message_builder.build_v4_message(
+                    transmission.beacon_id,
+                    transmission.position,
+                    transmission.signal_quality,
+                    transmission.sequence_number,
+                    crate::message_parser::unix_time_us(),
                 )
             }
         }.map_err(|e| TransmissionError::MessageBuildFailed(e.to_string()))

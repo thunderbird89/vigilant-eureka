@@ -154,7 +154,7 @@ mod tests {
 
         #[test]
         fn down_from_depth_follows_the_surface(
-            lat in -80.0f64..80.0, bearing in 0.0f64..6.28, distance in 0.0f64..5000.0,
+            lat in -80.0f64..80.0, bearing in 0.0f64..std::f64::consts::TAU, distance in 0.0f64..5000.0,
             depth in 0.0f64..500.0,
         ) {
             let reference = at(lat, 20.0, 0.0);

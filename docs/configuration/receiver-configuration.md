@@ -26,7 +26,7 @@ command lines exit with code 2.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--depth <M>` | none | Depth from the pressure sensor of the receiver |
+| `--depth <M>` | none | Current depth from the pressure sensor of the receiver |
 | `--depth-sigma <M>` | 0.5 | Standard deviation of `--depth` |
 | `--sound-speed <M/S>` | 1500 | Sound speed measured on site, 1400 to 1600 |
 | `--sound-speed-sigma <M/S>` | 2 with `--sound-speed`, else 20 | Standard deviation of the sound speed |
@@ -50,37 +50,63 @@ The stated accuracy is only as good as these values. Do not state smaller errors
   another depth. About 570 m from the buoys and 60 m deep, 10 m/s of error (0.7 %) shift the depth by
   more than 30 m. Unless a submerged beacon settles the depth, a receiver without a sensor
   reports `Depth: not determined` and prints the possible range.
+- **The depth reading counts as current, the signals may be older.** The receiver may have moved up or
+  down since the signals arrived, so the older they are, the less the reading helps to place them. The
+  reported depth is that of now.
+- **Over surface buoys nothing checks the depth sensor.** With the first four anchors of
+  `receiver/anchors.json`, which are near the surface, and the receiver at 60 m, `--depth 90` is
+  accepted. The only sign is the warning `Depth is from the sensor alone: a faulty sensor would go
+  unnoticed`, which appears whenever the ranges cannot confirm the depth to 10 m. The horizontal position is then hardly wrong, but the depth is. Together
+  with the fifth anchor, at 150 m, the same reading is refused as inconsistent.
 - **Without both options the receiver often refuses to give a position at all**, unless it is near the
   centre of the buoys. Anywhere else, an uncertain depth and sound speed also shift the horizontal
-  position. Four buoys at the corners of a 1 km square and a receiver at 60 m depth give, with times
-  rounded to 1 ms:
+  position, and the stated accuracy covers all depths that fit. Four buoys at the corners of a 1 km
+  square and a receiver at 60 m depth give, with times rounded to 1 ms:
 
   | Receiver, metres from a corner | Neither option | `--sound-speed 1500` | `--depth 60` |
   |---|---|---|---|
   | 500, 500 (centre) | 2.1 m | 2.0 m | 2.0 m |
-  | 400, 300 | refused (10.6 m) | 2.9 m | 2.5 m |
-  | 100, 100 | refused (30.7 m) | 5.1 m | 4.1 m |
+  | 400, 300 | refused (14.7 m) | 3.9 m | 2.5 m |
+  | 100, 100 | refused (40.7 m) | 6.4 m | 4.0 m |
 
-  The refusal reads `Position too uncertain to report: 10.6 m horizontally (95%), limit 10.0 m, ...`
+  The refusal reads `Position too uncertain to report: 14.7 m horizontally (95%), limit 10.0 m, ...`
   or, if two separate places fit, `Ambiguous position: solutions ... m apart horizontally fit the
   ranges.` Pass `--depth`, `--sound-speed` or, best, both.
 - **The stated accuracy assumes that no beacon is faulty.** A faulty one sends a wrong position or
   time, or its signal arrives late over a detour. The line `Horizontal accuracy if one anchor is
-  faulty` states the radius that still holds if any **one** anchor is wrong by any amount. It does not
-  cover two faulty anchors. Take these warnings seriously:
+  faulty` states the radius that still holds if any **one** anchor is wrong by any amount. It comes with
+  every position, but there is a warning only if it exceeds 10 m, so always read it. Take these
+  warnings seriously:
 
   | Warning | Meaning |
   |---|---|
   | `Not cross-checked: a faulty anchor would go unnoticed` | Without one of the anchors, the others give no position. Always so with three |
   | `Weak cross-check: with one faulty anchor the position can be 32 m off` | The others give a position, but it allows an error above the limit of 10 m |
   | `Weak cross-check: with one faulty anchor the depth can be ... m off` | The same for the depth |
+  | `Disagrees with the other measurements, accuracy reduced: 005, depth sensor` | The rest fits clearly better without one of the listed measurements, but not so much better that the position is refused. One of them may be faulty. The stated accuracy is widened to hold if one of them is |
+  | `Depth is not determined because of the disagreement` | The depth is withheld, because without one of these measurements it could be more than 10 m off |
 
   A depth sensor does not replace an anchor: with three anchors and a sensor, one signal delayed by
   30 ms moved the position by 48 m at a stated accuracy of 3.8 m, with the first of these warnings.
-- **Use at least four anchors, better six.** With four or five a fault is usually noticed, but nothing is
-  excluded: the receiver gives no position and prints `Anchor ranges are inconsistent`, with
-  the suspects if there are any. A faulty anchor is excluded only if it can be identified without doubt
-  and at least five others remain, so it takes six. The warning is then `Ignored faulty anchor`.
+- **Use at least four anchors, better six.** With four or five, a faulty anchor normally leads to **no
+  position**: nothing is excluded, and the receiver prints `Anchor ranges are inconsistent`, with the
+  suspects if there are any. A faulty anchor is excluded only if it can be identified without doubt and
+  at least five others remain, so it takes six. The warning is then `Ignored faulty anchor`.
+
+  Not every fault is refused. With the first four or all five anchors of `receiver/anchors.json`,
+  `--depth 60.2` and `--sound-speed 1500`, one signal late by
+  - 1 to 4 ms gave a position up to 3.7 m off, partly without a warning, at a stated accuracy of 2.2 m,
+  - 5 or 6 ms gave a position up to 5.2 m off with the warning
+    `Disagrees with the other measurements`, or none,
+  - 7 ms or more gave no position.
+
+  The position was always within the accuracy for one faulty anchor. In a weak layout even a large fault
+  passes: with only anchors 001, 003, 004 and 005, and 004 late by 30 ms, the position was 48 m off at a
+  stated accuracy of 3.8 m. The only sign was the warning `Weak cross-check`, with 106 m.
+- **Two faulty anchors at the same time can give a wrong position without any warning.** With the first
+  four anchors of `receiver/anchors.json` and `--depth 60 --sound-speed 1500`, 001 late by 30 ms and 003
+  early by 30 ms moved the position by 46 m. The stated accuracy was 2.2 m, and 3.7 m if one anchor is
+  faulty. Check the clocks of all beacons, because a common cause can affect several of them.
 - **Motion adds to the stated accuracy**: `--max-speed` times the age of the oldest signal used. At
   the default 1 m/s, a signal 5 s old adds 5 m. Set `--max-speed` to the highest speed the receiver can
   reach with the current, because the position is otherwise further off than stated. If
@@ -423,7 +449,7 @@ let anchors = [
 
 - **Maximum anchor age**: Keep under 5 seconds for real-time applications
 - **Position timeout**: Balance accuracy vs. responsiveness
-- **Minimum anchors**: 3 give a position, 4 or more allow faults to be detected, 6 or more allow the faulty anchor to be excluded
+- **Minimum anchors**: 3 give a position, 4 or more allow a fault to be detected, which then usually means no position, 6 or more allow the faulty anchor to be excluded
 
 ## Best Practices
 

@@ -26,14 +26,15 @@ cargo run -p receiver -- virtual --sim-position 32.124,45.478,60 \
 Output of step 3:
 
 ```
-Track: lat=32.1240000, lon=45.4780000, depth=60.30 m, accuracy 2.4 m horizontal, 1.0 m vertical, speed 0.00 m/s (...), new track
+Track: lat=32.1240000, lon=45.4780000, depth=60.30 m, accuracy 2.3 m horizontal, 1.0 m vertical, speed 0.00 m/s (east 0.00, north 0.00, down 0.00), new track
 Error against --sim-position: horizontal 0.00 m, depth +0.30 m
-[2] Fix: lat=32.1240000, lon=45.4780000, depth=60.30 m, accuracy 2.4 m horizontal, 1.0 m vertical, 4 anchors, if one anchor is faulty: 3.6 m
+[2] Fix: lat=32.1240000, lon=45.4780000, depth=60.30 m, accuracy 2.3 m horizontal, 1.0 m vertical, 4 anchors, if one anchor is faulty: 3.5 m
 ```
 
 `Fix` is computed from the latest signal of each beacon. `Track` is the smoothed position. The
 accuracy is a 95 % bound for the case that no beacon is faulty. The last value of `Fix` is the
-horizontal bound that also holds if one of them is. The first attempts can fail until enough beacons were heard.
+horizontal bound that also holds if one of them is. Both grow with the age of the signals, so they can
+differ by some 0.1 m between runs. The first attempts can fail until enough beacons were heard.
 
 `cargo run -p receiver -- virtual-receiver-demo` shows the same without an emulator.
 
@@ -114,13 +115,16 @@ Both start what they need on a free port.
 | `Connection failed` | The daemon is not running, or listens on another port |
 | `Insufficient anchors: 0 available` | Different channel names, or the daemon has no running beacons |
 | `Insufficient anchors: 2 available, 3 required` | Not enough beacons, or `--max-age` is shorter than the transmission interval |
-| `Anchor ranges are inconsistent` | No `--sim-position`, a `--sound-speed` that differs from the one of the daemon, a wrong clock, or a faulty beacon. It is excluded only if at least five others remain |
+| `Anchor ranges are inconsistent` | No `--sim-position`, a `--sound-speed` that differs from the one of the daemon, a wrong clock, or a faulty beacon. With four or five beacons, a faulty one usually leads to no position. It is excluded only if at least five others remain |
 | `Position too uncertain to report` | Usually `--depth` and `--sound-speed` are missing and the receiver is not near the centre of the beacons: pass at least one of them, better both. Otherwise the signals are old (transmit more often), or the beacons do not surround the receiver |
 | `Ambiguous position` | Two separate places fit the ranges: pass `--depth` and `--sound-speed`, or add a beacon |
 | `Not cross-checked: a faulty anchor would go unnoticed` | Without one of the beacons the others give no position, as always with three: add a beacon |
 | `Weak cross-check: with one faulty anchor ...` | One faulty beacon could shift the position or depth by the stated distance: add a beacon, or pass `--depth` and `--sound-speed` |
+| `Depth is from the sensor alone: a faulty sensor would go unnoticed` | Normal over surface buoys, whose ranges hardly determine the depth. Compare the sensor with another one, or add a deep beacon |
+| `Disagrees with the other measurements, accuracy reduced: ...` | One of the listed beacons, or the depth sensor, may be faulty. The stated accuracy allows for it. Check them, also `--depth` and `--sound-speed` |
+| `Depth is not determined because of the disagreement` | Follows from the warning above: without one of these measurements, the depth could be more than 10 m off |
 | `Ignored faulty anchor` | The ranges of all others agree without this beacon. Check it |
-| `Reduced horizontal accuracy` | The stated accuracy is worse than 5 m, often because the signals are old |
+| `Reduced horizontal accuracy` | The stated accuracy is worse than 5 m, often because the signals are old, `--depth` is missing or the measurements disagree |
 | `timestamp resolution of message format V2` | V2 cannot be used for ranging; create the beacons with V4 |
 | `Degenerate geometry` | The beacons are (almost) on a line |
 | `Depth: not determined` | Expected with surface beacons only; add `--depth` |

@@ -111,14 +111,15 @@ Rules:
 Measured 2026-12-28. Remove an entry when you fix it. Do not mistake these for
 regressions from your change, and do not add to them.
 
+- **Two faulty anchors at the same time can give a wrong position** without a warning. `solver.rs` checks for one fault only: with four buoys, one signal 30 ms late and another 30 ms early moved the position by 46 m at a stated accuracy of 2.2 m. See `docs/configuration/receiver-configuration.md`.
 - **A beacon without GPS keeps broadcasting its last position**: `gps.max_fix_age_s` is not enforced, and `transmission_manager` sends queued positions without checking their age.
 - **`transducer_depth_m` defaults to 0** and nothing warns if it was never set.
-- **`emergency_beacon.rs`** sends DISTRESS and EMRG_ID messages as JSON, which `MessageParser` cannot read, reports a missing position as 0, 0, 0, and blocks while it retries.
+- **`emergency_beacon.rs`** sends DISTRESS and EMRG_ID messages in a format of its own with a JSON payload, which `MessageParser` cannot read, reports a missing position as 0, 0, 0, and blocks while it retries.
 - **The demo recovery strategies in `shared-positioning/src/error_handling.rs`** suggest fewer anchors or stale data. The receiver does not act on them; do not wire them up.
 - **`beacon-emulator`**: `status` and `list` always show 0 messages sent and the starting position. The daemon keeps running without IPC if the port is taken.
 - **Older documentation describes commands and options that do not exist**, such as `beacon config update` and `beacon validate-config --strict`: `docs/api/cli-interface.md`, `docs/manuals/cli-tools.md`, `docs/deployment/quick-start.md` and `docs/troubleshooting/common-issues.md`. Trust `--help`.
-- **Coverage**: 68.9% lines, 71.6% functions over the whole workspace. By crate: `receiver` 92.2 / 92.7, `shared-positioning` 68.0 / 63.6, `beacon-emulator` 65.2 / 74.2, `beacon` 58.7 / 61.2. So `--fail-under` still fails. Lowest: `beacon-emulator`'s `daemon_server.rs`, `monitor.rs` and `scenario_templates.rs`, and `shared-positioning`'s `config.rs`, all 0%, and `beacon`'s `cli.rs`, 28%. The system tests stop the emulator daemon by killing it, so what runs in it is not counted.
-- **Compiler warnings**: `shared-positioning`, `beacon` and `beacon-emulator` have dozens of unused imports and variables.
+- **Coverage**: 70.8% lines, 73.7% functions over the whole workspace (repeated runs differ by about 0.1), so `--fail-under` still fails. By crate in the same run: `receiver` 93.0 / 93.4, `shared-positioning` 68.0 / 63.7, `beacon-emulator` 65.2 / 74.2, `beacon` 58.8 / 61.2. With `-p` only the tests of that crate count, which gives the same within 0.2 except for `shared-positioning`: 55.7 / 51.9. Lowest: `beacon-emulator`'s `daemon_server.rs`, `monitor.rs` and `scenario_templates.rs`, `shared-positioning`'s `config.rs` and `receiver`'s `coordinate_system_demo.rs`, all 0%, `beacon-emulator`'s `main.rs`, 19%, and `beacon`'s `cli.rs`, 28%. The system tests stop the emulator daemon by killing it, so what runs in it is not counted.
+- **Compiler warnings**: all crates have some, `shared-positioning` and `beacon` dozens, mostly unused imports and variables.
 
 ## Before you finish
 

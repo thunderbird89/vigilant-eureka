@@ -136,8 +136,11 @@ squares, with the pressure sensor as an additional measurement if there is one.
 - **Fewer than 3 anchors, or anchors on a line:** error
 - **Contradictory ranges:** a single faulty anchor is excluded if it can be identified without doubt and at least five others remain, otherwise error
 - **Undetected fault:** the position is computed again without each anchor in turn. The result states how far off it can be if any one anchor is faulty, with a warning if that exceeds the accuracy limit
+- **Suspect measurement:** if the rest fits clearly better without one anchor or without the pressure sensor, the stated accuracy is widened to hold without it, with a warning. The depth is withheld, or the position refused, if that exceeds the limit
+- **Two simultaneous faults:** not covered; they can give a wrong position without a warning
+- **Pressure sensor:** the reading is current, the signals may be older. The vertical motion possible in between is added to its uncertainty
 - **Motion:** the highest receiver speed times the age of the oldest signal is added to the stated accuracy
-- **Undetermined depth (e.g. surface buoys only):** horizontal position without a depth
+- **Undetermined depth (e.g. surface buoys only):** horizontal position without a depth. Its stated accuracy covers all depths that fit, so it is refused more often than with a pressure sensor
 - **3 Anchors Only:** position without cross-check, with a warning, also if there is a pressure sensor
 
 #### 4. Coordinate System Manager

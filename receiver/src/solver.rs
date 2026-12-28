@@ -159,7 +159,8 @@ pub struct PositionFix {
     /// Radius that contains the true horizontal position with 95 % probability,
     /// provided that no anchor is faulty beyond the configured errors
     pub horizontal_accuracy_m: f64,
-    /// Half-width of the 95 % depth interval, also if `depth_m` is `None`
+    /// Half-width of the 95 % depth interval, also if `depth_m` is `None`. Assumes that
+    /// the depth sensor works; a warning says if the ranges cannot confirm it.
     pub vertical_accuracy_m: f64,
     /// The same two if any one of the anchors is faulty by any amount. Infinite if
     /// the others do not give a position. `warnings` mentions them only if they exceed
@@ -237,6 +238,8 @@ struct Separation {
     suspected_horizontal_m: f64,
     suspected_vertical_m: f64,
     suspects: Vec<String>,
+    /// There is a depth reading and the ranges alone do not confirm it
+    depth_unchecked: bool,
 }
 
 /// Compare the estimate with those without each measurement in turn.
@@ -267,6 +270,7 @@ fn separate(
         suspected_horizontal_m: 0.0,
         suspected_vertical_m: 0.0,
         suspects: Vec::new(),
+        depth_unchecked: false,
     };
     let mut largest_improvement: f64 = 0.0;
     let mut suspect = |id: &str, (horizontal, vertical, cost): (f64, f64, f64), separation: &mut Separation| {
@@ -292,6 +296,7 @@ fn separate(
     }
     if depth.is_some() {
         let bounds = bound(Problem::new(anchors, positions, None, config)).unwrap_or(UNKNOWN);
+        separation.depth_unchecked = bounds.1 > config.max_vertical_accuracy_m;
         suspect(DEPTH_SENSOR, bounds, &mut separation);
     }
     if separation.suspected_horizontal_m > config.max_horizontal_accuracy_m {
@@ -497,7 +502,7 @@ impl Problem {
             // The reading is current. The receiver may have moved up or down since the
             // newest signal arrived.
             covariance[(count, count)] =
-                reading.sigma_m.powi(2) + (config.max_receiver_speed_mps / 2.0 * newest).powi(2);
+                reading.sigma_m.powi(2) + (config.max_receiver_speed_mps * newest).powi(2);
         }
         let whitening = covariance
             .cholesky()
@@ -941,6 +946,9 @@ impl Problem {
             ));
         } else if depth_known && vertical > config.max_vertical_accuracy_m {
             warnings.push(format!("Weak cross-check: with one faulty anchor the depth can be {vertical:.0} m off"));
+        }
+        if depth_known && separation.depth_unchecked {
+            warnings.push("Depth is from the sensor alone: a faulty sensor would go unnoticed".to_string());
         }
         let doubtful = horizontal_accuracy_m > estimate.horizontal_accuracy_m
             || vertical_accuracy_m > estimate.vertical_accuracy_m;

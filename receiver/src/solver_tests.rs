@@ -553,9 +553,10 @@ fn motion_since_the_signals_is_part_of_the_accuracy() {
         observation.age_s = 4.0;
     }
     let fix = solve(&heard, reading, &config).unwrap();
-    // 2 m/s for 4 s. The depth reading helps a little less, as it is newer.
+    // 2 m/s for 4 s, and up to 2 m because the depth may have changed by 8 m as well,
+    // so the reading says less about where the signals arrived
     let increase = fix.horizontal_accuracy_m - fresh.horizontal_accuracy_m;
-    assert!((8.0..8.5).contains(&increase), "{increase} {fix:?}");
+    assert!((8.0..10.0).contains(&increase), "{increase} {fix:?}");
     let now = at(408.0, 300.0, 60.0);
     assert!(horizontal_error(&fix, &now) <= fix.horizontal_accuracy_m, "{fix:?}");
 }
@@ -793,4 +794,21 @@ fn suspect_measurement_that_matters_is_refused() {
     let fix = solve(&heard, None, &lenient).unwrap();
     assert!(horizontal_error(&fix, &truth) <= fix.horizontal_accuracy_m, "{fix:?}");
     assert!(fix.warnings.iter().any(|w| w == "Disagrees with the other measurements, accuracy reduced: 1"), "{fix:?}");
+}
+
+/// Surface buoys do not notice a wrong depth sensor, so the fix has to say so.
+#[test]
+fn unchecked_depth_sensor_is_reported() {
+    let config = SolverConfig::with_measured_sound_speed(1500.0);
+    let unchecked = |fix: &PositionFix| fix.warnings.iter().any(|w| w.contains("faulty sensor would go unnoticed"));
+    let truth = at(400.0, 300.0, 30.0);
+    let wrong = DepthReading { depth_m: 40.0, sigma_m: 0.5 };
+    let fix = solve(&hear(&SQUARE, &truth, 1500.0), Some(wrong), &config).unwrap();
+    assert!((fix.depth_m.unwrap() - 40.0).abs() < 1.0 && unchecked(&fix), "{fix:?}");
+
+    // A deep anchor determines the depth without the sensor
+    let deep = [(0., 0., 0.), (1000., 0., 0.), (1000., 1000., 0.), (0., 1000., 0.), (400., 350., 150.)];
+    let right = DepthReading { depth_m: 30.0, sigma_m: 0.5 };
+    let fix = solve(&hear(&deep, &truth, 1500.0), Some(right), &config).unwrap();
+    assert!(!unchecked(&fix), "{fix:?}");
 }

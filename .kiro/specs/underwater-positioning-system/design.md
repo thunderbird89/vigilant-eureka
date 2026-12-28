@@ -133,7 +133,7 @@ pub struct GeodeticPosition {
 
 **Algorithm:** `receiver/src/solver.rs` fits the position to the measured ranges by generalised least
 squares, with the pressure sensor as an additional measurement if there is one.
-- **Fewer than 3 anchors, or anchors on a line:** error
+- **Fewer than 3 anchors, or anchors so close to a line that the two sides cannot be told apart:** error
 - **Contradictory ranges:** a single faulty anchor is excluded if it can be identified without doubt and at least five others remain, otherwise error
 - **Undetected fault:** the position is computed again without each anchor in turn. The result states how far off it can be if any one anchor is faulty, with a warning if that exceeds the accuracy limit
 - **Suspect measurement:** if the rest fits clearly better without one anchor or without the pressure sensor, the stated accuracy is widened to hold without it, with a warning. The depth is withheld, or the position refused, if that exceeds the limit
